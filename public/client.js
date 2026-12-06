@@ -11,6 +11,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ---------------------------------------------------------------- settings */
 // Player settings (settings menu), saved per browser. Loaded first: antialias is fixed when the renderer is made.
@@ -122,6 +123,7 @@ const sun = new THREE.DirectionalLight(0xfff1d6, 2.6);
 sun.position.copy(SUN_DIR).multiplyScalar(80);
 Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 10, far: 160 });
 scene.add(sun);
+scene.add(sun.target); // moved around on big maps (followSun)
 applyGraphics();
 
 /* ------------------------------------------------------- constants (server) */
@@ -327,9 +329,12 @@ function buildWorld(cfg) {
   sky.material.uniforms.top.value.set(theme.skyTop);
   sky.material.uniforms.horizon.value.set(theme.haze);
   scene.fog.color.set(theme.haze);
-  const sh = arena.half + 15;
+  [scene.fog.near, scene.fog.far] = theme.fog || [90, 260]; // big maps fade out sooner (and draw less)
+  // shadows: small maps fit in one fixed shadow box; big ones get a box that follows the player (see followSun)
+  const sh = Math.min(arena.half + 15, SHADOW_FOLLOW);
   Object.assign(sun.shadow.camera, { left: -sh, right: sh, top: sh, bottom: -sh });
   sun.shadow.camera.updateProjectionMatrix();
+  sun.position.copy(SUN_DIR).multiplyScalar(80); sun.target.position.set(0, 0, 0);
 
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(arena.half * 2, arena.half * 2),
@@ -356,23 +361,56 @@ function buildWorld(cfg) {
     world.add(m); colliders.push(m);
   }
 
-  const mats = new Map();
+  // obstacles: one merged mesh per colour, so a big map is a handful of draw calls instead of hundreds
+  const byColor = new Map();
   for (const b of boxes) {
     const isCrate = b.c === CRATE_COLOR;
-    if (!mats.has(b.c)) {
-      mats.set(b.c, isCrate
-        ? new THREE.MeshStandardMaterial({ map: crate, roughness: 0.8 })
-        : new THREE.MeshStandardMaterial({ color: b.c, map: concrete, roughness: 0.85 }));
-    }
     const geo = new THREE.BoxGeometry(b.w, b.h, b.d);
     // crates show one full crate face per side; everything else tiles concrete by world size
-    const m = new THREE.Mesh(isCrate ? geo : worldUV(geo, b.w, b.h, b.d, 3), mats.get(b.c));
-    m.position.set(b.x, b.h / 2, b.z);
+    if (!isCrate) worldUV(geo, b.w, b.h, b.d, 3);
+    geo.translate(b.x, b.h / 2, b.z);
+    if (!byColor.has(b.c)) byColor.set(b.c, []);
+    byColor.get(b.c).push(geo);
+  }
+  for (const [c, geos] of byColor) {
+    const mat = c === CRATE_COLOR
+      ? new THREE.MeshStandardMaterial({ map: crate, roughness: 0.8 })
+      : new THREE.MeshStandardMaterial({ color: c, map: concrete, roughness: 0.85 });
+    const m = new THREE.Mesh(mergeGeometries(geos), mat);
+    geos.forEach((g) => g.dispose());
     m.castShadow = m.receiveShadow = true;
     m.userData.static = true;
     world.add(m); colliders.push(m);
   }
+
+  // decoration (not solid, so not in colliders): tree tops above head height, house roofs
+  const trees = boxes.filter((b) => b.k === 'tree');
+  if (trees.length) {
+    const leaves = new THREE.InstancedMesh(new THREE.ConeGeometry(2.4, 5.5, 7), new THREE.MeshStandardMaterial({ color: 0x3f6b35, roughness: 0.9 }), trees.length);
+    const mtx = new THREE.Matrix4();
+    trees.forEach((b, i) => leaves.setMatrixAt(i, mtx.makeTranslation(b.x, b.h - 1.6, b.z)));
+    leaves.castShadow = true;
+    world.add(leaves);
+  }
+  if (cfg.roofs && cfg.roofs.length) {
+    const geos = cfg.roofs.map((r) => new THREE.BoxGeometry(r.w + 0.4, 0.3, r.d + 0.4).translate(r.x, r.h + 0.15, r.z));
+    const roof = new THREE.Mesh(mergeGeometries(geos), new THREE.MeshStandardMaterial({ color: 0x6d4c3d, roughness: 0.85 }));
+    geos.forEach((g) => g.dispose());
+    roof.castShadow = roof.receiveShadow = true;
+    world.add(roof);
+  }
+  isBrMap = !!cfg.br;
+  if (isBrMap) drawMinimapBase();
   rebuildRayTargets();
+}
+
+// big maps: keep a sharp shadow box around the player instead of stretching one over the whole map
+const SHADOW_FOLLOW = 60;
+function followSun() {
+  if (arena.half + 15 <= SHADOW_FOLLOW) return;
+  const sx = Math.round(px / 4) * 4, sz = Math.round(pz / 4) * 4; // snap, so shadows don't shimmer as you walk
+  sun.target.position.set(sx, 0, sz);
+  sun.position.set(sx + SUN_DIR.x * 80, SUN_DIR.y * 80, sz + SUN_DIR.z * 80);
 }
 function rebuildRayTargets() {
   rayTargets = [...colliders];
@@ -846,7 +884,7 @@ window.addEventListener('keydown', (e) => {
     if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
     if (e.code === 'Escape' && !buyOpen && !e.repeat) { isPaused() ? resumeGame() : showPause(); return; }
     if (isPaused()) return;
-    if (act === 'buy' && !e.repeat) toggleBuy();
+    if (act === 'buy' && !e.repeat) { if (matchMode !== 'br') toggleBuy(); }
     else if (buyOpen) {
       const i = e.code.startsWith('Digit') ? Number(e.code.slice(5)) - 1 : -1;
       if (i >= 0 && BUY_LIST[i]) buy(BUY_LIST[i]);
@@ -1199,7 +1237,8 @@ function updateScoreboard() {
     `<tr class="${r.me ? 'me' : ''} ${r.bot ? 'bot' : ''}"><td class="l ${r.team != null ? 'team' + r.team : ''}">${i + 1}. ${escapeHtml(r.n)}${r.me ? ' (you)' : ''}</td>` +
     `<td>${r.k}</td><td>${r.d}</td><td>${(r.k / Math.max(1, r.d)).toFixed(2)}</td></tr>`
   ).join('');
-  if (matchMode === 'tdm') {
+  if (matchMode === 'br') $('scoreGoal').textContent = 'Battle royale — last one standing wins';
+  else if (matchMode === 'tdm') {
     const t = [0, 0];
     for (const r of rows) if (r.team != null) t[r.team] += r.k;
     $('scoreGoal').textContent = `RED ${t[0]} — BLUE ${t[1]} · first team to ${killsToWin} kills wins`;
@@ -1237,6 +1276,7 @@ function connect(name, first) {
 
 // stop showing the match (back to the lobby, or disconnected)
 function leaveGame() {
+  setBrHud(false); outOfMatch = false; zoneState = null;
   matchEndsAt = 0;
   toggleBuy(false);
   closeChat();
@@ -1264,7 +1304,9 @@ function onMessage(m) {
       buildWorld(m);
       const me = m.players.find((p) => p.i === myId);
       if (me) { px = me.x; py = me.y; pz = me.z; yaw = me.w; pitch = me.h; }
-      hp = START_HP; reloading = false; alive = true; playing = true;
+      hp = START_HP; reloading = false; alive = !m.spectate; playing = true;
+      outOfMatch = !!m.spectate;
+      setBrHud(!!m.br);
       slots = [null, null]; // so the inv that follows fills every magazine
       resetMotion();
       document.body.classList.add('playing'); // hides the cursor (also when pointer lock is unavailable)
@@ -1279,7 +1321,9 @@ function onMessage(m) {
       audio();
       killsToWin = m.ktw;
       const side = m.team === 0 ? ' · you are RED' : m.team === 1 ? ' · you are BLUE' : '';
-      banner(m.mapName.toUpperCase() + (m.mode === 'tdm' ? ' — TEAM DEATHMATCH' : ' — FREE-FOR-ALL') + side + ' · first to ' + m.ktw + ' · B to buy', 3200);
+      if (m.br) banner(m.spectate ? 'BATTLE ROYALE IN PROGRESS — YOU JOIN NEXT ROUND' : 'BATTLE ROYALE — STAY INSIDE THE BLUE ZONE', 4200);
+      else banner(m.mapName.toUpperCase() + (m.mode === 'tdm' ? ' — TEAM DEATHMATCH' : ' — FREE-FOR-ALL') + side + ' · first to ' + m.ktw + ' · B to buy', 3200);
+      if (m.spectate) showOut('Match in progress', 'You join the next round. Watching from above.');
       break;
     }
     case 'inv': if (WEAPONS.pistol) applyInv(m); break; // the join-time copy can arrive before welcome; welcome is followed by another
@@ -1301,7 +1345,7 @@ function onMessage(m) {
       break;
     case 'chat': addChat(m); break;
     case 'pong': pingMs = Math.round(performance.now() - m.c); break;
-    case 'snap': if (playing) onSnapshot(m); break;
+    case 'snap': if (playing) { onSnapshot(m); if (m.zone) { zoneState = m.zone; zoneAt = performance.now(); updateZoneMesh(); } } break;
 
     case 'shot': {
       if (m.id === myId || !playing) break; // already shown locally
@@ -1320,6 +1364,8 @@ function onMessage(m) {
       break;
     }
     case 'hitc': showHitmarker(m.part); break;
+    case 'placed': showOut('You placed #' + m.place + ' of ' + m.of, 'Watching from above until the round ends.'); break;
+    case 'banner': banner(m.text, 3800); sfxBlip(660, 0.15, 0.3, 'sine'); break;
     case 'ammo': // the server rejected a shot: take its count (it's the one that counts)
       if (m.slot === cur && !reloading) { ammoBySlot[cur] = m.mag; reserveBySlot[cur] = m.reserve; updateWeaponUI(); }
       break;
@@ -1347,8 +1393,10 @@ function onMessage(m) {
       if (victimIsMe) {
         alive = false; firing = false; aiming = false;
         toggleBuy(false);
-        deathUntil = performance.now() + (m.rs || 3000);
+        deathUntil = m.rs ? performance.now() + m.rs : 0; // 0: no respawn (battle royale elimination; 'placed' follows)
         ui.killerLine.textContent = 'Killed by ' + m.killer + (m.head ? ' (headshot)' : '');
+        $('respawnLine').classList.toggle('hidden', !m.rs);
+        $('placeLine').classList.add('hidden');
         ui.death.classList.remove('hidden');
         syncScoreboard();
         sfxDeath();
@@ -1365,7 +1413,7 @@ function onMessage(m) {
         px = m.x; py = m.y; pz = m.z;
         yaw = Math.atan2(m.x, m.z); pitch = 0; // face the map centre, same as the server
         hp = m.hp; reloading = false;
-        alive = true;
+        alive = true; outOfMatch = false;
         slots = [null, null]; // fresh loadout: the inv that follows refills every magazine
         resetMotion();
         ui.reloadTip.classList.remove('on');
@@ -1490,6 +1538,10 @@ function updateCamera(nowT, dt) {
     const slideTilt = nowT < slideUntil ? 0.06 : 0;
     camera.rotation.set(clamp(pitch + recoilP, -1.55, 1.55) + shy, yaw + recoilY,
       shx - lean * 0.12 + slideTilt + (sprinting ? Math.sin(bobPhase) * 0.01 : 0));
+  } else if (outOfMatch && zoneState) {
+    // out of the battle royale (or joined late): look down on the zone from above
+    camera.position.set(zoneState.x, Math.max(60, zoneState.r * 0.9), zoneState.z + Math.max(40, zoneState.r * 0.6));
+    camera.lookAt(zoneState.x, 0, zoneState.z);
   } else {
     // death cam: slump + tilt
     camera.rotation.z += (0.45 - camera.rotation.z) * Math.min(1, dt * 4);
@@ -1534,6 +1586,8 @@ function frame() {
     updateCamera(nowT, dt);
     updateRemotes(nowT);
     updateEffects(nowT);
+    followSun();
+    if (isBrMap) updateBrHud(nowT);
 
     if (matchEndsAt) {
       const left = Math.max(0, Math.ceil((matchEndsAt - nowT) / 1000));
@@ -1552,6 +1606,80 @@ function frame() {
   if (useBloom) composer.render();
   else renderer.render(scene, camera); // applies tone mapping + sRGB itself
   updateStats(nowT);
+}
+
+/* ----------------------------------------------------------- battle royale */
+let isBrMap = false, outOfMatch = false, zoneState = null, zoneAt = 0, brHudAt = 0;
+// the zone: a see-through blue wall where the safe circle ends, and a white ring where it's heading
+const zoneWall = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 96, 1, true),
+  new THREE.MeshBasicMaterial({ color: 0x3f8cff, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }));
+const ringPts = Array.from({ length: 128 }, (_, i) => new THREE.Vector3(Math.cos(i / 128 * Math.PI * 2), 0, Math.sin(i / 128 * Math.PI * 2)));
+const zoneNext = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(ringPts), new THREE.LineBasicMaterial({ color: 0xffffff, fog: false }));
+zoneWall.visible = zoneNext.visible = false;
+scene.add(zoneWall, zoneNext);
+function updateZoneMesh() {
+  const z = zoneState;
+  zoneWall.visible = zoneNext.visible = !!z;
+  if (!z) return;
+  zoneWall.scale.set(Math.max(0.1, z.r), 80, Math.max(0.1, z.r)); zoneWall.position.set(z.x, 40, z.z);
+  zoneNext.scale.set(Math.max(0.1, z.nr), 1, Math.max(0.1, z.nr)); zoneNext.position.set(z.nx, 0.3, z.nz);
+  zoneNext.visible = z.st !== 'final' && z.nr < z.r - 0.5;
+}
+function setBrHud(on) {
+  for (const id of ['brBar', 'minimap']) $(id).classList.toggle('hidden', !on);
+  $('moneyWrap').classList.toggle('hidden', on);
+  if (!on) { $('zoneWarn').classList.add('hidden'); ui.hud.classList.remove('outside'); zoneWall.visible = zoneNext.visible = false; }
+}
+// eliminated / joined late: a death card without the respawn countdown, and the overhead camera
+function showOut(title, line) {
+  outOfMatch = true; alive = false; firing = false; aiming = false;
+  ui.killerLine.textContent = title;
+  $('respawnLine').classList.add('hidden');
+  $('placeLine').textContent = line;
+  $('placeLine').classList.remove('hidden');
+  ui.death.classList.remove('hidden');
+}
+const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+function updateBrHud(nowT) {
+  if (nowT - brHudAt < 200 || !zoneState) return; // 5x a second is plenty for text and the minimap
+  brHudAt = nowT;
+  const z = zoneState, left = z.left - (nowT - zoneAt);
+  $('brAlive').textContent = z.alive + ' ALIVE';
+  $('brZone').textContent = z.st === 'final' ? 'FINAL ZONE' : z.st === 'shrink' ? 'ZONE SHRINKING ' + mmss(left) : 'ZONE SHRINKS IN ' + mmss(left);
+  $('brZone').classList.toggle('shrink', z.st === 'shrink');
+  const out = alive && Math.hypot(px - z.x, pz - z.z) > z.r;
+  $('zoneWarn').classList.toggle('hidden', !out);
+  ui.hud.classList.toggle('outside', out);
+  drawMinimap();
+}
+
+// minimap: the map drawn once (drawMinimapBase), then zone, other players you can see and you on top
+let mmBase = null;
+const MM = 180;
+function drawMinimapBase() {
+  mmBase = document.createElement('canvas');
+  mmBase.width = mmBase.height = MM;
+  const g = mmBase.getContext('2d'), k = MM / (arena.half * 2);
+  g.fillStyle = '#56653d'; g.fillRect(0, 0, MM, MM);
+  for (const b of boxes) {
+    g.fillStyle = b.k === 'tree' ? '#2f4a28' : b.k === 'rock' ? '#7b7f82' : b.k === 'wall' ? '#d8d2c0' : '#a0896a';
+    g.fillRect((b.x - b.w / 2 + arena.half) * k, (b.z - b.d / 2 + arena.half) * k, Math.max(1, b.w * k), Math.max(1, b.d * k));
+  }
+}
+function drawMinimap() {
+  const c = $('minimap'), g = c.getContext('2d'), k = MM / (arena.half * 2), H = arena.half;
+  if (mmBase) g.drawImage(mmBase, 0, 0);
+  const z = zoneState;
+  if (z) {
+    g.lineWidth = 2;
+    g.strokeStyle = '#4fa3ff'; g.beginPath(); g.arc((z.x + H) * k, (z.z + H) * k, z.r * k, 0, Math.PI * 2); g.stroke();
+    if (z.st !== 'final') { g.strokeStyle = '#ffffff'; g.beginPath(); g.arc((z.nx + H) * k, (z.nz + H) * k, z.nr * k, 0, Math.PI * 2); g.stroke(); }
+  }
+  // you: an arrow pointing where you look
+  const mx = (px + H) * k, mz = (pz + H) * k;
+  g.save(); g.translate(mx, mz); g.rotate(-yaw);
+  g.fillStyle = '#ffd23d'; g.beginPath(); g.moveTo(0, -7); g.lineTo(5, 5); g.lineTo(0, 2); g.lineTo(-5, 5); g.closePath(); g.fill();
+  g.restore();
 }
 
 /* ------------------------------------------------------------ fps + ping */
@@ -1795,14 +1923,20 @@ function renderLobby(m) {
   $('setMode').value = st.mode; $('setKtw').value = st.ktw;
   $('setBots').value = st.bots; $('setSkill').value = st.skill;
   if ($('setKtw').value !== String(st.ktw)) { fillSelect($('setKtw'), [[st.ktw, st.ktw], ...m.ktws.map((k) => [k, k])]); $('setKtw').value = st.ktw; }
-  $('setFF').checked = st.ff; $('setPrivate').checked = st.private; $('setVote').checked = st.vote;
+  $('setFF').checked = st.ff; $('setPrivate').checked = st.private; $('setVote').checked = st.vote; $('setBrRespawn').checked = st.brRespawn;
   $('setFF').closest('label').classList.toggle('hidden', !tdm);
+  // battle royale has its own map and rules: hide what it doesn't use
+  const br = st.mode === 'br';
+  for (const id of ['setKtw', 'setTime', 'setMoney', 'setVote']) $(id).closest('label').classList.toggle('hidden', br);
+  $('setBrRespawn').closest('label').classList.toggle('hidden', !br);
+  $('mapCards').classList.toggle('hidden', br);
+  $('brNote').classList.toggle('hidden', !br);
   document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => { s.disabled = !isHost; });
   $('hostNote').textContent = isHost ? '(you are host)' : '(host decides)';
 
   // map cards: vote (everyone) or pick (host only)
   const votes = m.maps.map((_, i) => m.players.filter((p) => p.vote === i).length);
-  $('mapNote').textContent = st.vote ? '— click to vote; most votes wins, a tie keeps the highlighted map' : isHost ? '— click to choose' : '— the host chooses';
+  $('mapNote').textContent = br ? '' : st.vote ? '— click to vote; most votes wins, a tie keeps the highlighted map' : isHost ? '— click to choose' : '— the host chooses';
   $('mapCards').innerHTML = '';
   m.maps.forEach((mp, i) => {
     const card = document.createElement('button');
@@ -1834,6 +1968,7 @@ const sendSettings = () => send({
   ktw: Number($('setKtw').value), bots: Number($('setBots').value), skill: $('setSkill').value,
   maxPlayers: Number($('setMax').value), time: Number($('setTime').value), money: Number($('setMoney').value),
   respawn: Number($('setRespawn').value), ff: $('setFF').checked, private: $('setPrivate').checked, vote: $('setVote').checked,
+  brRespawn: $('setBrRespawn').checked,
 });
 document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => s.addEventListener('change', sendSettings));
 
@@ -1849,7 +1984,7 @@ async function refreshRooms() {
   for (const r of list) {
     const row = document.createElement('div'); row.className = 'roomRow';
     const info = document.createElement('span');
-    info.textContent = `${r.host}'s room · ${r.map} · ${r.mode === 'tdm' ? 'Teams' : 'FFA'} · ${r.players}/${r.max}${r.phase === 'playing' ? ' · in match' : ''}`;
+    info.textContent = `${r.host}'s room · ${r.map} · ${{ tdm: 'Teams', br: 'Battle royale' }[r.mode] || 'FFA'} · ${r.players}/${r.max}${r.phase === 'playing' ? ' · in match' : ''}`;
     const btn = document.createElement('button');
     btn.textContent = r.players >= r.max ? 'Full' : 'Join';
     btn.disabled = r.players >= r.max;
