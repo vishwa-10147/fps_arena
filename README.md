@@ -30,26 +30,11 @@ Then open the printed URL:
   The default is **Medium**: simple shadows, no glow, and at most one rendered pixel per screen point, so it runs well on laptops and MacBooks. Low turns shadows off. High adds soft shadows and glow.
 - **Audio:** master, gunshot, and hit/kill sound volumes, and a hit-sound switch.
 
-## Desktop app (Windows and Mac)
+## Who can play
 
-The same game also runs as a desktop app. It hosts its own server, so opening it is all it takes to create a room.
-
-```bash
-npm install
-npm run app        # run the desktop app from source
-npm run dist:win   # build dist/ArenaFPS-1.0.0-windows.exe (one file, no install needed)
-npm run dist:mac   # build the Mac app (.dmg). Run this on a Mac: Apple only allows Mac builds there
-```
-
-- The app uses port 3000 if it is free, otherwise any free port (shown in the invite link).
-- **Game → Go online** starts the Cloudflare invite link (needs `cloudflared`: `winget install --id Cloudflare.cloudflared` on Windows, `brew install cloudflared` on Mac) and copies it.
-- To join a friend, paste their invite link in the menu's **Join with invite link** field. **Game → Home** returns to your own server.
-- The builds aren't code-signed. Windows SmartScreen shows **More info → Run anyway**. On a Mac, right-click the app → **Open** the first time.
-
-### Cross-platform play
-
-Browser, Windows app and Mac app players can all join the same room. Whoever hosts runs the server (the desktop app or `npm start`),
-and everyone else loads the game from that server, so all players always run the same version.
+Anyone with a modern browser (Chrome, Edge, Firefox or Safari on Windows, Mac or Linux) can play, with nothing to install.
+The host runs the server on their PC (`npm start`, or `npm run online` for friends outside the Wi-Fi), and everyone
+else opens the host's invite link, so all players always run the same version. The host's PC must stay on while people play.
 
 ## Rooms and lobby
 
@@ -75,7 +60,7 @@ and everyone else loads the game from that server, so all players always run the
 | Input | Action |
 |---|---|
 | `W A S D` | Move (smooth acceleration) |
-| `Shift` | Sprint (can't shoot while sprinting) |
+| `Shift` | Sprint (you can shoot while sprinting, less accurately) |
 | `Space` | Jump (stands up first if crouched/prone) |
 | `C` | Crouch (toggle). While sprinting: **slide** |
 | `Z` | Prone (toggle) |
@@ -146,4 +131,9 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (48 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (60 checks).
+
+## Credits
+
+- Soldier character and animations (`public/models/Soldier.glb`): from the three.js examples
+  (https://github.com/mrdoob/three.js/tree/r170/examples/models/gltf), character and animations originally from Adobe Mixamo.

@@ -35,10 +35,10 @@ function httpGet(path) {
 
 class Client {
   // first = the opening message: { t: 'create' } or { t: 'join', room }
-  constructor(name, first = { t: 'create' }) {
+  constructor(name, first = { t: 'create' }, port = PORT) {
     this.name = name;
     this.events = [];
-    this.ws = new WebSocket(`ws://localhost:${PORT}/ws`);
+    this.ws = new WebSocket(`ws://localhost:${port}/ws`);
     this.ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
       this.events.push(m);
@@ -88,20 +88,26 @@ function rayBoxes2D(boxes, ox, oz, dx, dz, maxD, H = 30) {
 async function duel(a, b, stop = () => false) {
   const me = () => a.lastSnap && a.lastSnap.ps.find((p) => p.i === a.welcome.id);
   const them = () => a.lastSnap && a.lastSnap.ps.find((p) => p.i === b.welcome.id);
-  let shots = 0;
+  let shots = 0, side = 1, stuck = 0, last = null;
   const t0 = Date.now();
   while (Date.now() - t0 < 15000 && shots < 8 && !stop()) {
     const p = me(), q = them();
     if (!p || !q || !q.a) { await sleep(50); continue; }
+    // walls really block now: if we stop making progress, go around the other way
+    stuck = last && Math.hypot(p.x - last.x, p.z - last.z) < 0.1 ? stuck + 1 : 0;
+    last = p;
+    if (stuck > 10) { side = -side; stuck = 0; }
     const dx = q.x - p.x, dz = q.z - p.z, L = Math.hypot(dx, dz) || 1;
     const clear = rayBoxes2D(a.welcome.boxes, p.x, p.z, dx / L, dz / L, L, a.welcome.arena.half) >= L - 0.1;
     if (L > 3 || !clear) { // close in (sidestep when blocked)
       const step = Math.min(0.9, L);
-      const sx = clear ? 0 : -dz / L * 0.9, sz = clear ? 0 : dx / L * 0.9;
+      const sx = clear ? 0 : -dz / L * 0.9 * side, sz = clear ? 0 : dx / L * 0.9 * side;
       a.send({ t: 'state', x: p.x + (dx / L) * step + sx, y: 0, z: p.z + (dz / L) * step + sz, yaw: Math.atan2(-dx, -dz), pitch: 0 });
       await sleep(45); continue;
     }
     const dy = 1.2 - 1.6, L3 = Math.hypot(dx, dy, dz);
+    a.send({ t: 'state', x: p.x, y: 0, z: p.z, yaw: Math.atan2(-dx, -dz), pitch: Math.atan2(dy, L) }); // face the target, like a real client
+    await sleep(30);
     a.send({ t: 'shoot', dir: [dx / L3, dy / L3, dz / L3] });
     shots++;
     await sleep(260);
@@ -119,6 +125,8 @@ async function main() {
   ok(three.status === 200 && three.body.length > 100000, `GET /vendor/three/three.module.js (${three.body.length} bytes)`);
   const css = await httpGet('/style.css');
   ok(css.status === 200, 'GET /style.css');
+  const glb = await new Promise((res) => http.get(URL + '/models/Soldier.glb', (r) => { const c = []; r.on('data', (d) => c.push(d)); r.on('end', () => res({ status: r.statusCode, buf: Buffer.concat(c) })); }));
+  ok(glb.status === 200 && glb.buf.slice(0, 4).toString() === 'glTF', `soldier model is served (${(glb.buf.length / 1048576).toFixed(1)} MB glTF)`);
 
   // --- join two players ---
   const alice = new Client('Alice');
@@ -204,6 +212,8 @@ async function main() {
       // aim at chest, slight vertical component
       const dy = 1.2 - 1.6;
       const L3 = Math.sqrt(vx * vx + dy * dy + vz * vz);
+      alice.send({ t: 'state', x: ox, y: 0, z: oz, yaw: Math.atan2(-vx, -vz), pitch: Math.atan2(dy, 1) });
+      await sleep(30);
       alice.send({ t: 'shoot', dir: [vx / L3, dy / L3, vz / L3] });
       killed = alice.events.find((m) => m.t === 'killed' && m.victim === bob.welcome.id);
       await sleep(140);
@@ -245,22 +255,12 @@ async function main() {
   ok(!!aliveSnap, 'Bob alive again in snapshot');
 
   // --- health regen: hit Bob once, then +10 hp after 10 s without damage ---
-  let hitHp = null;
-  for (let i = 0; i < 40 && hitHp === null; i++) {
-    const a = aliceState(), b = bobState();
-    if (!a || !b || !b.a) { await sleep(100); continue; }
-    const dx = b.x - a.x, dz = b.z - a.z, L = Math.hypot(dx, dz) || 1;
-    if (rayBoxes2D(alice.welcome.boxes, a.x, a.z, dx / L, dz / L, L, alice.welcome.arena.half) < L - 0.1) {
-      alice.send({ t: 'state', x: b.x - (dx / L) * 2, y: 0, z: b.z - (dz / L) * 2, yaw: 0, pitch: 0 }); // step closer
-      await sleep(120); continue;
-    }
-    const dy = 1.2 - 1.6, L3 = Math.hypot(dx, dy, dz);
-    const before = bob.events.length;
-    alice.send({ t: 'shoot', dir: [dx / L3, dy / L3, dz / L3] });
-    await sleep(200);
-    const h = bob.events.slice(before).find((m) => m.t === 'hurt');
-    if (h && h.hp > 0) hitHp = h.hp;
-  }
+  alice.send({ t: 'reload' }); // the kill used up part of the SMG magazine
+  await sleep(1700);
+  const mark0 = bob.events.length;
+  await duel(alice, bob, () => bob.events.slice(mark0).some((m) => m.t === 'hurt'));
+  const firstHit = bob.events.slice(mark0).find((m) => m.t === 'hurt' && m.hp > 0);
+  const hitHp = firstHit ? firstHit.hp : null;
   if (hitHp === null) { console.log('  - skipped regen check (could not land a single hit)'); }
   else {
     // healed = hp went up without a respawn in between (a respawn would also reset hp to 100)
@@ -388,13 +388,95 @@ async function main() {
   jo.close();
   await sleep(200);
 
+  // --- anti-cheat: server-side ammo, aim check, walls, flood limit ---
+  const kim = new Client('Kim');
+  await kim.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Kim)');
+  kim.send({ t: 'settings', bots: 0, map: 0, vote: false });
+  await kim.waitFor((m) => m.t === 'lobby' && m.settings.bots === 0, 2000, 'kim settings');
+  kim.send({ t: 'start' });
+  await kim.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Kim)');
+  await kim.waitFor((m) => m.t === 'snap', 2000, 'snap(Kim)');
+  const kimMe = () => kim.lastSnap.ps.find((p) => p.i === kim.welcome.id);
+  const k0 = kimMe();
+  const face = (yaw) => { const p = kimMe(); kim.send({ t: 'state', x: p.x, y: 0, z: p.z, yaw, pitch: 0 }); };
+  const fwd = (yaw) => [-Math.sin(yaw), 0, -Math.cos(yaw)];
+  const shots = () => kim.events.filter((m) => m.t === 'shot' && m.id === kim.welcome.id).length;
+  face(k0.w); await sleep(60);
+  kim.send({ t: 'shoot', dir: fwd(k0.w + Math.PI) }); // straight behind
+  await sleep(250);
+  ok(shots() === 0, 'a shot far from where the player is looking is rejected');
+  for (let i = 0; i < 13; i++) { kim.send({ t: 'shoot', dir: fwd(k0.w) }); await sleep(215); }
+  await sleep(150);
+  const empty = kim.events.find((m) => m.t === 'ammo');
+  ok(shots() === 12 && empty && empty.mag === 0, `pistol fires 12, the 13th is refused and the real count is sent (${shots()} shots)`);
+  kim.send({ t: 'reload' });
+  kim.send({ t: 'shoot', dir: fwd(k0.w) }); await sleep(250);
+  ok(shots() === 12, 'no shooting while reloading');
+  await sleep(1100);
+  kim.send({ t: 'shoot', dir: fwd(k0.w) }); await sleep(250);
+  ok(shots() === 13, 'reload refills the magazine from spare ammo');
+  // walk in one fixed direction straight through the nearest block: the server must stop Kim at its face
+  const start = kimMe();
+  // a block Kim can walk into square-on: its closest point is on a flat face, not a corner (at a corner or an angle you slide, which is allowed)
+  const near = (b) => [Math.max(b.x - b.w / 2, Math.min(start.x, b.x + b.w / 2)), Math.max(b.z - b.d / 2, Math.min(start.z, b.z + b.d / 2))];
+  const square = kim.welcome.boxes.filter((b) => Math.abs(start.x - b.x) < b.w / 2 - 0.6 || Math.abs(start.z - b.z) < b.d / 2 - 0.6);
+  const H = kim.welcome.arena.half;
+  // no block square-on from this spawn: walk straight at the nearest outer wall instead
+  const box = square.reduce((best, b) => { const [x, z] = near(b), [bx, bz] = near(best); return Math.hypot(x - start.x, z - start.z) < Math.hypot(bx - start.x, bz - start.z) ? b : best; }, square[0] || null);
+  const [cx, cz] = box ? near(box) : Math.abs(start.x) > Math.abs(start.z) ? [Math.sign(start.x) * H, start.z] : [start.x, Math.sign(start.z) * H];
+  const L0 = Math.hypot(cx - start.x, cz - start.z), ux = (cx - start.x) / L0, uz = (cz - start.z) / L0;
+  for (let i = 0; i < 60; i++) {
+    const p = kimMe();
+    kim.send({ t: 'state', x: p.x + ux * 0.6, y: 0, z: p.z + uz * 0.6, yaw: 0, pitch: 0 });
+    await sleep(60);
+  }
+  const end = kimMe();
+  const inside = kim.welcome.boxes.some((b) => Math.abs(end.x - b.x) < b.w / 2 && Math.abs(end.z - b.z) < b.d / 2);
+  const past = (end.x - cx) * ux + (end.z - cz) * uz; // > 0 = got through the block's face
+  ok(!inside && past < 0, `walls stop movement (walked ${Math.hypot(end.x - start.x, end.z - start.z).toFixed(1)} m into a block and stopped at its face)`);
+  let closed = false;
+  kim.ws.addEventListener('close', () => { closed = true; });
+  for (let i = 0; i < 400; i++) kim.send({ t: 'chat', text: '' });
+  await sleep(300);
+  ok(closed, 'a client flooding the server is disconnected');
+
+  // --- spawn protection: a second server with protection on (the main one runs with it off) ---
+  const sp = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3124', SPAWN_PROTECT_MS: '1500' }, stdio: 'ignore' });
+  for (let i = 0; i < 40; i++) { try { await new Promise((res, rej) => http.get('http://localhost:3124/', res).on('error', rej)); break; } catch { await sleep(150); } }
+  const lia = new Client('Lia', { t: 'create' }, 3124);
+  await lia.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Lia)');
+  lia.send({ t: 'settings', bots: 0 });
+  await lia.waitFor((m) => m.t === 'lobby' && m.settings.bots === 0, 2000, 'lia settings');
+  lia.send({ t: 'start' });
+  await lia.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Lia)');
+  const fresh = await lia.waitFor((m) => m.t === 'snap', 2000, 'snap(Lia)');
+  ok(fresh && fresh.ps[0].sp === 1, 'a fresh spawn is protected');
+  await sleep(1800);
+  ok(lia.lastSnap.ps[0].sp === 0, 'spawn protection wears off');
+  lia.close(); sp.kill();
+
+  // --- battle royale (server side): own map, zone in snapshots, last one standing ---
+  const ray = new Client('Ray');
+  await ray.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Ray)');
+  ray.send({ t: 'settings', mode: 'br', bots: 1, brRespawn: false });
+  await ray.waitFor((m) => m.t === 'lobby' && m.settings.mode === 'br', 2000, 'br set');
+  ray.send({ t: 'start' });
+  const rw = await ray.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Ray)');
+  ok(rw && rw.mapName === 'Outlands' && rw.arena.half === 200 && rw.boxes.length > 200, `battle royale uses its own big map (${rw?.boxes.length} solid boxes)`);
+  const zs = await ray.waitFor((m) => m.t === 'snap' && m.zone, 2000, 'zone in snapshot');
+  ok(zs && zs.zone.r > 200 && zs.zone.alive === 2, 'snapshots carry the safe zone and how many are alive');
+  const brWin = await ray.waitFor((m) => m.t === 'winner', 15000, 'zone ends the round'); // test zone runs ~60x faster
+  ok(!!brWin, `the zone closes and the last one standing wins (${brWin?.name})`);
+  ray.close();
+  await sleep(200);
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------- boot server */
 const server = spawn(process.execPath, ['server.js'], {
-  env: { ...process.env, PORT: String(PORT), KILLS_TO_WIN: '1', TIME_UNIT_MS: '1000' },
+  env: { ...process.env, PORT: String(PORT), KILLS_TO_WIN: '1', TIME_UNIT_MS: '1000', SPAWN_PROTECT_MS: '0' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 server.stdout.on('data', () => {});

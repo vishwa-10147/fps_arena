@@ -9,6 +9,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 
 /* ---------------------------------------------------------------- settings */
 // Player settings (settings menu), saved per browser. Loaded first: antialias is fixed when the renderer is made.
@@ -24,7 +26,7 @@ const DEFAULTS = {
   ch: { color: '#ffffff', len: 7, thick: 2, gap: 4, outline: true, dot: false, opacity: 1, dynamic: true },
   // medium by default: light enough for laptops (MacBook Air included)
   quality: 'medium', scale: 1, aa: true, fov: 78, showFps: false, showPing: false,
-  vol: { master: 0.8, guns: 1, ui: 1 }, hitSound: true,
+  vol: { master: 0.8, guns: 1, ui: 1, steps: 1 }, hitSound: true,
 };
 const S = (() => {
   let saved = {};
@@ -419,6 +421,37 @@ function nameSprite(name, colorHex) {
   return s;
 }
 
+// animated soldier model for other players (public/models/Soldier.glb). Until it loads (or if it fails) players are capsules.
+const SOLDIER_HEIGHT = 1.8; // matches the server's standing hit zones
+let soldier = null;
+const soldierReady = new GLTFLoader().loadAsync('/models/Soldier.glb').then((g) => {
+  const box = new THREE.Box3().setFromObject(g.scene);
+  soldier = { scene: g.scene, clips: g.animations, scale: SOLDIER_HEIGHT / (box.max.y - box.min.y) };
+}).catch((e) => console.warn('soldier model not loaded, using simple players', e));
+
+// one soldier per player: its own skeleton (SkeletonUtils), materials (tint/transparency) and animation mixer
+// teamCol: red/blue uniform tint in team mode; null keeps the uniform's own colours (name tags tell players apart)
+function makeSoldier(teamCol) {
+  const model = SkeletonUtils.clone(soldier.scene);
+  model.scale.setScalar(soldier.scale);
+  const tint = teamCol === null ? null : new THREE.Color(0xffffff).lerp(new THREE.Color(teamCol), 0.45);
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    o.material = o.material.clone();
+    if (tint && o.material.name === 'VanguardBodyMat') o.material.color.copy(tint);
+    o.castShadow = true;
+    o.frustumCulled = false; // animated limbs can leave the bind-pose bounds
+    o.raycast = () => {}; // tracers hit the invisible capsule + head instead: cheap, and they carry playerHit
+  });
+  const mixer = new THREE.AnimationMixer(model);
+  const act = {};
+  for (const name of ['Idle', 'Walk', 'Run']) {
+    const clip = soldier.clips.find((c) => c.name === name);
+    if (clip) { act[name] = mixer.clipAction(clip); act[name].play(); act[name].setEffectiveWeight(name === 'Idle' ? 1 : 0); }
+  }
+  return { model, mixer, act };
+}
+
 const GUN_LEN = { pistol: 0.3, deagle: 0.4, smg: 0.5, shotgun: 0.8, rifle: 0.72, lmg: 0.9, sniper: 1.0 };
 
 function createRemote(s) {
@@ -459,6 +492,14 @@ function createRemote(s) {
   gun.position.set(0.28, 1.22, -0.32);
   pose.add(gun);
 
+  // the soldier replaces the capsule look; the capsule + head stay as invisible hit targets for local tracers
+  let anim = null;
+  if (soldier) {
+    anim = makeSoldier(s.tm != null ? col : null);
+    pose.add(anim.model);
+    body.material.visible = false; head.material.visible = false; helmet.visible = false;
+  }
+
   const tag = nameSprite(s.n, col);
   tag.position.y = 2.25;
   group.add(tag);
@@ -473,7 +514,7 @@ function createRemote(s) {
   else rayTargets.push(group);
 
   const r = {
-    id: s.i, name: s.n, color: col, mesh: group, pose, head, gun, tag, flash, isMe,
+    id: s.i, name: s.n, color: col, mesh: group, pose, head, gun, tag, flash, isMe, anim, lastX: null, lastZ: null, lastT: 0, speed: 0,
     buf: [], alive: !!s.a, kills: s.k, deaths: s.d, hp: s.hp, bot: !!s.b, stance: 'stand', weapon: null,
   };
   setRemoteLook(r, s.s || 'stand', s.g || 'pistol');
@@ -513,6 +554,8 @@ function onSnapshot(msg) {
     let r = players.get(s.i);
     if (!r) { r = createRemote(s); players.set(s.i, r); }
     r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm;
+    if (r.isMe) ui.hud.classList.toggle('protected', !!s.sp);
+    else if (r.prot !== !!s.sp) { r.prot = !!s.sp; setProtectedLook(r, r.prot); }
     if (r.isMe) {
       // the server is the source of truth for our hp (damage + regen)
       if (alive && s.a && s.hp !== hp) { hp = s.hp; updateHealthUI(); }
@@ -530,6 +573,14 @@ function onSnapshot(msg) {
   for (const [id, r] of players) {
     if (!seen.has(id)) { removeRemote(id); }
   }
+}
+
+// spawn-protected players look see-through until they can be hurt
+function setProtectedLook(r, on) {
+  r.mesh.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    for (const m of [].concat(o.material)) { if (m.visible) { m.transparent = on; m.opacity = on ? 0.45 : 1; } }
+  });
 }
 
 function removeRemote(id) {
@@ -556,7 +607,27 @@ function updateRemotes(nowT) {
     m.position.set(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f);
     m.rotation.y = lerpAngle(a.yaw, b.yaw, f);
     r.head.rotation.x = a.pitch + (b.pitch - a.pitch) * f;
+    if (r.anim && r.mesh.visible) animateSoldier(r, nowT);
   }
+}
+
+// blend idle / walk / run from how fast the player is actually moving
+function animateSoldier(r, nowT) {
+  const p = r.mesh.position, dt = r.lastT ? Math.min(0.1, (nowT - r.lastT) / 1000) : 0;
+  if (dt > 0 && r.lastX !== null) {
+    const v = Math.hypot(p.x - r.lastX, p.z - r.lastZ) / dt;
+    r.speed += (v - r.speed) * Math.min(1, dt * 8); // smooth out snapshot jitter
+  }
+  r.lastX = p.x; r.lastZ = p.z; r.lastT = nowT;
+  const sp = r.stance === 'prone' ? 0 : r.speed, { Idle, Walk, Run } = r.anim.act;
+  const run = clamp((sp - 4) / 2.5, 0, 1), walk = clamp(sp / 2, 0, 1) - run;
+  Idle?.setEffectiveWeight(1 - walk - run);
+  Walk?.setEffectiveWeight(walk);
+  Run?.setEffectiveWeight(run);
+  if (Walk) Walk.timeScale = clamp(sp / 2.6, 0.6, 1.5);
+  if (Run) Run.timeScale = clamp(sp / 6, 0.8, 1.4);
+  r.anim.mixer.update(dt);
+  remoteStep(r, sp, dt);
 }
 
 /* ------------------------------------------------------------- view model */
@@ -722,6 +793,27 @@ function sfxBlip(freq, dur, vol, type = 'square') {
   if (muted || vol <= 0) return; const ctx = audio(); const t = ctx.currentTime;
   const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq;
   o.connect(envGain(t, vol, dur)); o.start(t); o.stop(t + dur);
+}
+// footstep: a short low thud of noise, panned left/right toward where it came from
+function sfxStep(vol, pan) {
+  vol *= S.vol.steps;
+  if (muted || vol <= 0.01) return; const ctx = audio(); const t = ctx.currentTime;
+  const src = ctx.createBufferSource(); src.buffer = noiseBuf;
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380 + Math.random() * 160;
+  const pn = ctx.createStereoPanner(); pn.pan.value = clamp(pan, -1, 1);
+  const g = envGain(t, vol, 0.09); g.disconnect(); g.connect(pn); pn.connect(masterGain);
+  src.connect(lp); lp.connect(g); src.start(t, Math.random() * 0.3); src.stop(t + 0.1);
+}
+// steps for other players: by distance and side, quieter crouched, silent prone
+function remoteStep(r, sp, dt) {
+  if (!playing || r.stance === 'prone' || sp < 0.8) { r.stepAcc = 0; return; }
+  r.stepAcc = (r.stepAcc || 0) + sp * dt;
+  const stride = sp > 4.5 ? 1.7 : 1.15;
+  if (r.stepAcc < stride) return;
+  r.stepAcc -= stride;
+  const dx = r.mesh.position.x - px, dz = r.mesh.position.z - pz, d = Math.hypot(dx, dz) || 1;
+  const vol = Math.max(0, 1 - d / 32) * (r.stance === 'crouch' ? 0.25 : sp > 4.5 ? 0.9 : 0.55);
+  sfxStep(vol, (dx * Math.cos(yaw) - dz * Math.sin(yaw)) / d); // dot with the camera's right vector
 }
 const sfxHit = () => sfxBlip(1500, 0.06, 0.25);
 const sfxHead = () => { sfxBlip(1900, 0.06, 0.28); setTimeout(() => sfxBlip(2400, 0.05, 0.22), 45); };
@@ -954,7 +1046,7 @@ function sprayKick(W, name, n) {
 const _dir = new THREE.Vector3(), _d2 = new THREE.Vector3();
 function tryShoot(nowT) {
   const W = wp();
-  if (reloading || !slots[cur] || sprinting) return;
+  if (reloading || !slots[cur]) return; // sprinting may shoot; moving already widens the spread
   if (nowT - lastShot < W.fireMs) return;
   if (ammoBySlot[cur] <= 0) { startReload(); return; }
   if (nowT - lastShot > W.fireMs * 1.8 + 150) sprayN = 0; // a new burst starts the pattern over
@@ -1021,6 +1113,7 @@ function startReload() {
   reloading = true;
   aiming = false;
   reloadEnd = performance.now() + W.reloadMs;
+  send({ t: 'reload' }); // the server keeps its own ammo count
   ui.reloadTip.textContent = 'RELOADING…';
   ui.reloadTip.classList.add('on');
   sfxReload();
@@ -1227,6 +1320,9 @@ function onMessage(m) {
       break;
     }
     case 'hitc': showHitmarker(m.part); break;
+    case 'ammo': // the server rejected a shot: take its count (it's the one that counts)
+      if (m.slot === cur && !reloading) { ammoBySlot[cur] = m.mag; reserveBySlot[cur] = m.reserve; updateWeaponUI(); }
+      break;
 
     case 'hurt': {
       hp = m.hp;
@@ -1288,7 +1384,7 @@ function onMessage(m) {
 
 /* --------------------------------------------------------------- main loop */
 let prevT = performance.now();
-let bobPhase = 0;
+let bobPhase = 0, lastStepN = 0;
 
 function resetMotion() {
   vx = vz = vy = 0; onGround = true;
@@ -1310,7 +1406,6 @@ function updateSelf(dt, nowT) {
   // sprint: Shift while moving forward and standing, not aiming/reloading
   const sliding = nowT < slideUntil;
   sprinting = !sliding && held('sprint') && f > 0 && stance === 'stand' && !aiming && onGround && !reloading;
-  if (sprinting) firing = false;
   const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1);
 
   // smooth acceleration toward the wished velocity (less control in the air; almost none mid-slide)
@@ -1342,6 +1437,9 @@ function updateSelf(dt, nowT) {
 
   // view bob (faster when sprinting, slower when low)
   bobPhase += dt * (moving && onGround ? 10.5 * (sprinting ? 1.35 : 1) * (stance === 'stand' ? 1 : 0.6) : 0);
+  // own footsteps, one per view-bob dip (quiet: mostly so moving feels grounded)
+  const stepN = Math.floor(bobPhase / Math.PI);
+  if (stepN !== lastStepN) { lastStepN = stepN; if (moving && onGround && stance !== 'prone') sfxStep(stance === 'crouch' ? 0.1 : sprinting ? 0.35 : 0.25, 0); }
 
   // lean: hold Q / E (not prone, not sprinting); pulled back if the head would go into a wall
   let leanTarget = stance === 'prone' || sprinting ? 0 : (held('leanR') ? 1 : 0) - (held('leanL') ? 1 : 0);
@@ -1502,6 +1600,7 @@ const SETTINGS_TABS = {
     ['vol.master', 'range', 'Master volume', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
     ['vol.guns', 'range', 'Gunshots', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
     ['vol.ui', 'range', 'Hit, kill and alert sounds', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
+    ['vol.steps', 'range', 'Footsteps', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
     ['hitSound', 'check', 'Play a sound when you hit someone'],
   ],
 };
@@ -1635,7 +1734,7 @@ function showInvite() {
   document.querySelectorAll('.inviteText').forEach((el) => { el.textContent = note; });
   $('inviteUrl').textContent = inviteOnline ? roomLink() : 'room ' + roomCode;
 }
-// asked again whenever a room is shown, so going online later (desktop app menu) updates the link
+// asked again whenever a room is shown, so the link picks up the online address once the tunnel is up
 function refreshInvite() {
   fetch('/api/invite').then((r) => r.json()).then((d) => {
     inviteUrl = d.url || location.origin;
@@ -1821,8 +1920,10 @@ chatKeys($('lobbyChatInput'), () => {});
 ui.nameInput.value = localStorage.getItem('arenaFpsName') || '';
 ui.codeInput.value = (new URLSearchParams(location.search).get('room') || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
 if (ui.codeInput.value) ui.join.classList.add('primary'); // came from an invite link
-function enterRoom(first) {
+async function enterRoom(first) {
   if (ws) return;
+  ui.menuStatus.textContent = 'Loading…';
+  await soldierReady; // players look right from the first frame
   const name = ui.nameInput.value.trim() || 'Player';
   localStorage.setItem('arenaFpsName', name);
   ui.menuStatus.textContent = 'Connecting…';
@@ -1836,18 +1937,6 @@ ui.join.addEventListener('click', () => {
   enterRoom({ t: 'join', room });
 });
 ui.codeInput.addEventListener('keydown', (e) => { if (e.code === 'Enter') ui.join.click(); });
-
-// desktop app: a friend's invite link opens their server's game in this window (Game > Home comes back)
-if (/Electron/.test(navigator.userAgent)) {
-  $('linkRow').classList.remove('hidden');
-  $('linkBtn').addEventListener('click', () => {
-    let url;
-    try { url = new URL($('linkInput').value.trim()); } catch {}
-    if (!url || !/^https?:$/.test(url.protocol)) { ui.menuStatus.textContent = 'Paste the whole link, like https://….trycloudflare.com/?room=ABCD'; return; }
-    location.href = url.href;
-  });
-  $('linkInput').addEventListener('keydown', (e) => { if (e.code === 'Enter') $('linkBtn').click(); });
-}
 
 // start drawing once every part of the file has loaded
 requestAnimationFrame(frame);

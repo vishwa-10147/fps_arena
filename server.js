@@ -12,6 +12,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
+const { generateBrMap } = require('./br-map');
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -27,15 +28,21 @@ const MOVE_SPEED = 7.5;           // units/s (used for validation + bots)
 const START_HP = 100;
 const KILLS_TO_WIN = Number(process.env.KILLS_TO_WIN) || 15; // default for new rooms; env override is for quick testing
 const KTW_OPTIONS = [5, 10, 15, 20, 30, 50];
-const MAX_PLAYERS = 12;           // per room, bots included (hard cap; hosts can pick lower)
+const MAX_PLAYERS = 16;           // per room, bots included (hard cap; hosts can pick lower)
 // host-pickable match options (lobby). Anything a client sends must be in these lists.
 const OPTIONS = {
-  maxPlayers: [2, 4, 6, 8, 10, 12],
+  maxPlayers: [2, 4, 6, 8, 10, 12, 16],
   time: [0, 5, 10, 15, 20],          // minutes; 0 = no time limit
   money: [800, 1600, 3000, 5000, 9000],
   respawn: [1, 3, 5, 10],            // seconds
 };
 const TIME_UNIT_MS = Number(process.env.TIME_UNIT_MS) || 60000; // env override is for quick testing
+// a fresh spawn can't be hurt for this long, or until it fires (env override: tests set 0)
+const SPAWN_PROTECT_MS = process.env.SPAWN_PROTECT_MS !== undefined ? Number(process.env.SPAWN_PROTECT_MS) : 3000;
+// anti-cheat
+const AIM_TOLERANCE = 0.7;   // rad between a shot and the last reported view; covers turning between 20 Hz state updates
+const RELOAD_SLACK_MS = 200; // the server starts its reload timer a network trip after the client did
+const MAX_MSGS_PER_SEC = 200;
 const TEAM_COLORS = [0xff5a5a, 0x5ab6ff]; // team deathmatch: red, blue
 
 const COLORS = [0xff5a5a, 0x5ab6ff, 0xffd25a, 0x7dff8a, 0xd28aff, 0x5affd2, 0xff8a5a, 0xffffff, 0x8a9bff, 0xff5ad2];
@@ -152,8 +159,19 @@ const MAPS = [
     ],
   },
 ];
+// battle royale: its own big map, used only in that mode (not in the MAPS rotation or vote)
+const BR_MAP = generateBrMap();
+// zone phases: [wait s, shrink s, radius after, damage per second while in this phase]
+const ZONE_PHASES = [[60, 60, 140, 1], [45, 45, 90, 2], [40, 40, 55, 3], [35, 35, 30, 5], [30, 30, 12, 8], [25, 25, 0, 10]];
+const ZONE_SEC = TIME_UNIT_MS / 60; // ms per zone second (tests speed this up with TIME_UNIT_MS)
+const isBr = (room) => room.settings.mode === 'br';
+const RESPAWN_LAST_PHASE = 3; // battle royale respawns (if on) stop when this zone shrink starts (the 4th)
+// still before the respawn cutoff?
+const brRespawnOpen = (room, t = now()) => room.settings.brRespawn && !!room.zone &&
+  (room.zone.phase < RESPAWN_LAST_PHASE || (room.zone.phase === RESPAWN_LAST_PHASE && t < room.zone.waitUntil));
+
 const mapPayload = (room) => ({
-  mapName: room.map.name, boxes: room.map.boxes, theme: room.map.theme,
+  mapName: room.map.name, boxes: room.map.boxes, theme: room.map.theme, roofs: room.map.roofs || [], br: !!room.map.br,
   arena: { half: room.map.half, wallH: room.map.wallH, ceil: CEIL },
 });
 
@@ -169,7 +187,7 @@ function makeRoom() {
   const room = {
     code, players: new Map(), hostId: null, phase: 'lobby',
     settings: { map: 0, mode: 'ffa', skill: 'normal', ktw: KILLS_TO_WIN, bots: 3,
-      maxPlayers: 12, time: 0, money: START_MONEY, respawn: 3, ff: false, private: false, vote: true },
+      maxPlayers: 12, time: 0, money: START_MONEY, respawn: 3, ff: false, private: false, vote: true, brRespawn: true },
     map: MAPS[0], matchEnded: false, teamKills: [0, 0], nextColor: 0, endTimer: null, endsAt: 0,
   };
   rooms.set(code, room);
@@ -283,7 +301,8 @@ function makePlayer(room, name, color, ws, isBot) {
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0,
     hp: START_HP, alive: true,
     kills: 0, deaths: 0,
-    lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0,
+    lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0, protectedUntil: 0,
+    ammo: [0, 0], reserve: [0, 0], reloadUntil: 0, // server-side magazine + spare rounds per slot
     money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
     armor: 0, helmet: false, ammoRefills: 0,
     stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
@@ -293,9 +312,17 @@ function makePlayer(room, name, color, ws, isBot) {
 }
 
 function spawnPointFor(self) {
-  const { map, players } = self.room;
-  let best = map.spawns[0], bestScore = -1;
-  for (const [sx, sz] of map.spawns) {
+  const { map, players, zone } = self.room;
+  let spawns = map.spawns;
+  if (zone && zone.r < 280) { // battle royale respawn: only inside the safe zone
+    spawns = spawns.filter(([x, z]) => Math.hypot(x - zone.x, z - zone.z) < zone.r - 3);
+    if (!spawns.length) { // no spawn point left in a small circle: anywhere clear in it
+      const a = Math.random() * Math.PI * 2, d = Math.random() * zone.r * 0.6;
+      return collide(zone.x + Math.cos(a) * d, zone.z + Math.sin(a) * d, P_RADIUS, map);
+    }
+  }
+  let best = spawns[0], bestScore = -1;
+  for (const [sx, sz] of spawns) {
     let score = Infinity;
     for (const p of players.values()) {
       if (!foes(self, p) || !p.alive) continue; // spawn away from enemies
@@ -321,18 +348,51 @@ function respawn(pl) {
   pl.slots = ['pistol', null];
   pl.cur = 0;
   pl.armor = 0; pl.helmet = false;
-  if (pl.isBot) botBuy(pl);
+  pl.protectedUntil = now() + SPAWN_PROTECT_MS;
+  if (pl.isBot && isBr(pl.room)) pl.slots = [BR_BOT_GUNS[Math.floor(Math.random() * BR_BOT_GUNS.length)], 'pistol'];
+  else if (pl.isBot) botBuy(pl);
+  fillAmmo(pl);
+  if (pl.isBot) pl.ai.ammo = weaponOf(pl).mag;
   broadcast(pl.room, { t: 'respawn', id: pl.id, x: r2(x), y: 0, z: r2(z), hp: START_HP });
   sendInv(pl);
 }
 
 const weaponOf = (pl) => WEAPONS[pl.slots[pl.cur]] || WEAPONS.pistol;
+const BR_BOT_GUNS = ['smg', 'shotgun', 'rifle', 'rifle', 'deagle'];
+
+// ammo: full magazine + spare rounds for a slot (or every slot)
+function fillAmmo(pl, only = null) {
+  for (let i = 0; i < 2; i++) {
+    if (only !== null && i !== only) continue;
+    const w = WEAPONS[pl.slots[i]];
+    pl.ammo[i] = w ? w.mag : 0;
+    pl.reserve[i] = w ? w.reserve : 0;
+  }
+  pl.reloadUntil = 0;
+}
+// a reload started with the 'reload' message completes here, once its time is up
+function settleReload(pl) {
+  if (!pl.reloadUntil || now() < pl.reloadUntil) return;
+  const w = weaponOf(pl), i = pl.cur;
+  const take = Math.min(w.mag - pl.ammo[i], pl.reserve[i]);
+  pl.ammo[i] += take; pl.reserve[i] -= take;
+  pl.reloadUntil = 0;
+}
+function handleReload(pl) {
+  if (!pl || !pl.alive) return;
+  settleReload(pl);
+  const w = weaponOf(pl), i = pl.cur;
+  if (pl.reloadUntil || pl.ammo[i] >= w.mag || pl.reserve[i] <= 0) return;
+  pl.reloadUntil = now() + Math.max(0, w.reloadMs - RELOAD_SLACK_MS);
+}
+// the server's count wins: a rejected shot tells the client what it really has
+const sendAmmo = (pl) => pl.ws && send(pl.ws, { t: 'ammo', slot: pl.cur, mag: pl.ammo[pl.cur], reserve: pl.reserve[pl.cur] });
 function sendInv(pl) {
   if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills });
 }
 
 function handleBuy(pl, w) {
-  if (!pl || !pl.alive) return;
+  if (!pl || !pl.alive || isBr(pl.room)) return; // battle royale: loot, no shop
   const gear = GEAR[w], wp = WEAPONS[w];
   if (!gear && !wp) return;
   const owned = wp ? pl.slots.indexOf(w) : -1;
@@ -344,18 +404,22 @@ function handleBuy(pl, w) {
   pl.money -= price;
   if (w === 'kevlar') pl.armor = 100;
   else if (w === 'helmet') { pl.armor = 100; pl.helmet = true; }
-  else if (w === 'ammo') pl.ammoRefills++; // client refills its reserve when this counter changes
-  else {
+  else if (w === 'ammo') { // client refills its reserve when this counter changes
+    pl.ammoRefills++;
+    for (let i = 0; i < 2; i++) if (pl.slots[i]) pl.reserve[i] = WEAPONS[pl.slots[i]].reserve;
+  } else {
     const empty = pl.slots.indexOf(null);
     const slot = empty >= 0 ? empty : pl.cur; // both full: replace the gun in hand
     pl.slots[slot] = w;
     pl.cur = slot;
+    fillAmmo(pl, slot);
   }
   sendInv(pl);
 }
 
 function handleSwitch(pl, slot) {
   if (!pl || (slot !== 0 && slot !== 1) || !pl.slots[slot]) return;
+  if (pl.cur !== slot) pl.reloadUntil = 0; // switching guns cancels a reload (the client does the same)
   pl.cur = slot;
   sendInv(pl);
 }
@@ -366,14 +430,15 @@ function startMatch(room) {
   const st = room.settings;
   if (st.vote) st.map = votedMap(room);
   room.phase = 'playing';
-  room.map = MAPS[st.map];
-  room.endsAt = st.time ? now() + st.time * TIME_UNIT_MS : 0;
+  room.map = isBr(room) ? BR_MAP : MAPS[st.map];
+  room.endsAt = st.time && !isBr(room) ? now() + st.time * TIME_UNIT_MS : 0;
+  if (isBr(room)) startZone(room);
   room.matchEnded = false;
   room.teamKills = [0, 0];
   for (const p of room.players.values()) {
     p.team = st.mode === 'tdm' ? p.side : null;
     if (p.team !== null) p.color = TEAM_COLORS[p.team];
-    p.kills = 0; p.deaths = 0; p.money = st.money; p.ammoRefills = 0;
+    p.kills = 0; p.deaths = 0; p.money = isBr(room) ? 0 : st.money; p.ammoRefills = 0;
   }
   const want = Math.min(st.bots, st.maxPlayers - room.players.size);
   for (let i = 0; i < want; i++) addBot(room);
@@ -427,11 +492,13 @@ function leaderName(room) {
   return top ? top.name : 'NOBODY';
 }
 
-function kill(victim, killer, head) {
+// cause: what to show as the killer when there's no player (the zone)
+function kill(victim, killer, head, cause = 'the arena') {
   const room = victim.room;
   victim.alive = false;
   victim.hp = 0;
   victim.deaths++;
+  if (isBr(room)) return brKill(room, victim, killer, head, cause);
   victim.respawnAt = now() + room.settings.respawn * 1000;
   if (killer && foes(killer, victim)) { // team kills (friendly fire on) pay nothing and don't score
     killer.kills++;
@@ -441,7 +508,90 @@ function kill(victim, killer, head) {
     const score = killer.team !== null ? room.teamKills[killer.team] : killer.kills;
     if (score >= room.settings.ktw) endMatch(room, killer.team !== null ? (killer.team ? 'BLUE TEAM' : 'RED TEAM') : killer.name);
   }
-  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : 'the arena', head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: room.settings.respawn * 1000 });
+  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : cause, head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: room.settings.respawn * 1000 });
+}
+
+/* ---------------------------------------------------------- battle royale */
+// no respawns: the dead learn their placement; the last one standing wins
+function brKill(room, victim, killer, head, cause) {
+  if (killer && killer !== victim) killer.kills++;
+  if (brRespawnOpen(room)) { // early on (respawns on): come back inside the zone
+    victim.respawnAt = now() + room.settings.respawn * 1000;
+    return broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : cause, head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: room.settings.respawn * 1000 });
+  }
+  victim.respawnAt = Infinity;
+  const alive = [...room.players.values()].filter((p) => p.alive);
+  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : cause, head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: 0 });
+  if (victim.ws) send(victim.ws, { t: 'placed', place: alive.length + 1, of: room.brCount });
+  // the last one alive wins; if the last two die together, the last to fall takes it
+  const pending = [...room.players.values()].some((p) => !p.alive && p.respawnAt !== Infinity); // died before the cutoff, still coming back
+  if (alive.length <= 1 && !pending) endMatch(room, alive.length ? alive[0].name : victim.name);
+}
+
+function startZone(room) {
+  const t = now();
+  room.brCount = room.players.size;
+  room.zone = { x: 0, z: 0, r: 290, fromX: 0, fromZ: 0, fromR: 290, toX: 0, toZ: 0, toR: 290, phase: 0, waitUntil: 0, shrinkEnd: 0, nextDmg: t + 1000 };
+  room.respawnsOver = !room.settings.brRespawn;
+  nextZonePhase(room, t);
+}
+// pick where the next circle goes (inside the current one) and when it starts shrinking
+function nextZonePhase(room, t) {
+  const zn = room.zone, ph = ZONE_PHASES[zn.phase];
+  zn.fromX = zn.x; zn.fromZ = zn.z; zn.fromR = zn.r;
+  if (!ph) { zn.waitUntil = zn.shrinkEnd = Infinity; return; }
+  const a = Math.random() * Math.PI * 2, d = Math.random() * Math.max(0, zn.r - ph[2]);
+  zn.toX = clamp(zn.x + Math.cos(a) * d, -BR_MAP.half + 10, BR_MAP.half - 10);
+  zn.toZ = clamp(zn.z + Math.sin(a) * d, -BR_MAP.half + 10, BR_MAP.half - 10);
+  zn.toR = ph[2];
+  zn.waitUntil = t + ph[0] * ZONE_SEC;
+  zn.shrinkEnd = zn.waitUntil + ph[1] * ZONE_SEC;
+}
+function updateZone(room, t) {
+  const zn = room.zone;
+  if (!room.respawnsOver && !brRespawnOpen(room, t)) { // from here on it's last one standing
+    room.respawnsOver = true;
+    broadcast(room, { t: 'banner', text: 'RESPAWNS ARE OVER — LAST ONE STANDING WINS' });
+    systemChat(room, 'Respawns are over: last one standing wins!');
+  }
+  // nobody left to come back and at most one alive: that's the winner
+  if (room.respawnsOver) {
+    const ps = [...room.players.values()], alive = ps.filter((p) => p.alive);
+    if (alive.length <= 1 && !ps.some((p) => !p.alive && p.respawnAt !== Infinity)) {
+      endMatch(room, alive.length ? alive[0].name : 'NOBODY');
+      return;
+    }
+  }
+  if (t >= zn.waitUntil && t < zn.shrinkEnd) {
+    const f = (t - zn.waitUntil) / (zn.shrinkEnd - zn.waitUntil);
+    zn.x = zn.fromX + (zn.toX - zn.fromX) * f; zn.z = zn.fromZ + (zn.toZ - zn.fromZ) * f; zn.r = zn.fromR + (zn.toR - zn.fromR) * f;
+  } else if (t >= zn.shrinkEnd) {
+    zn.x = zn.toX; zn.z = zn.toZ; zn.r = zn.toR;
+    zn.phase++;
+    nextZonePhase(room, t);
+  }
+  if (t < zn.nextDmg) return;
+  zn.nextDmg = t + 1000; // outside the circle hurts once a second, more each phase
+  const dmg = ZONE_PHASES[Math.min(zn.phase, ZONE_PHASES.length - 1)][3];
+  for (const p of room.players.values()) {
+    if (!p.alive || Math.hypot(p.x - zn.x, p.z - zn.z) <= zn.r) continue;
+    p.hp -= dmg;
+    p.lastHurtAt = t;
+    if (p.ws) send(p.ws, { t: 'hurt', dmg, hp: Math.max(0, p.hp), armor: Math.round(p.armor), helmet: p.helmet, by: 'the zone' });
+    if (p.hp <= 0) kill(p, null, false, 'the zone');
+    if (room.matchEnded) return;
+  }
+}
+// what clients need to draw the zone and its timer
+function zoneInfo(room) {
+  const zn = room.zone, t = now();
+  const shrinking = t >= zn.waitUntil && t < zn.shrinkEnd;
+  return {
+    x: r2(zn.x), z: r2(zn.z), r: r2(zn.r), nx: r2(zn.toX), nz: r2(zn.toZ), nr: r2(zn.toR),
+    st: zn.waitUntil === Infinity ? 'final' : shrinking ? 'shrink' : 'wait',
+    left: zn.waitUntil === Infinity ? 0 : Math.round((shrinking ? zn.shrinkEnd : zn.waitUntil) - t),
+    alive: [...room.players.values()].filter((p) => p.alive).length,
+  };
 }
 
 /* ---------------------------------------------------------------- shooting */
@@ -498,6 +648,7 @@ function traceBullet(pl, wp, ox, oy, oz, dx, dy, dz) {
   let bestT = stopT, victim = null, part = null;
   for (const p of players.values()) {
     if (p === pl || !p.alive || (!pl.room.settings.ff && !foes(pl, p))) continue; // friendly fire off: teammates are see-through
+    if (p.protectedUntil > now()) continue; // spawn protection
     const [lx, lz] = leanShift(p);
     const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
     for (const [zone, h, r, fwd] of STANCES[p.stance].zones) {
@@ -531,13 +682,16 @@ function applyDamage(victim, dmg, part, wp) {
   return Math.max(1, Math.round(hpDmg));
 }
 
-function handleShoot(pl, msg) {
+// bot = true: bots keep their own ammo and aim, so the anti-cheat checks are skipped
+function handleShoot(pl, msg, bot = false) {
   if (!pl || !pl.alive || pl.room.matchEnded) return;
   const t = now();
   const wp = weaponOf(pl);
-  // shortcut: only fire rate is enforced here; ammo/reload are trusted to the client. Track ammo server-side if cheating matters.
   if (t - pl.lastShot < wp.fireMs * 0.8) return; // 20% slack for network jitter
-  pl.lastShot = t;
+  if (!bot) {
+    settleReload(pl);
+    if (pl.reloadUntil || pl.ammo[pl.cur] <= 0) return sendAmmo(pl); // reloading or empty
+  }
 
   // one direction per pellet (shotgun) or a single dir
   const raw = Array.isArray(msg.dirs) ? msg.dirs.slice(0, wp.pellets || 1) : [msg.dir];
@@ -550,6 +704,16 @@ function handleShoot(pl, msg) {
     dirs.push([dx / L, dy / L, dz / L]);
   }
   if (!dirs.length) return;
+  if (!bot) {
+    // aim check: the shot must go roughly where the player was last looking (no shooting behind yourself)
+    const cp = Math.cos(pl.pitch);
+    const vx = -Math.sin(pl.yaw) * cp, vy = Math.sin(pl.pitch), vz = -Math.cos(pl.yaw) * cp;
+    const [dx, dy, dz] = dirs[0];
+    if (Math.acos(clamp(dx * vx + dy * vy + dz * vz, -1, 1)) > AIM_TOLERANCE) return;
+    pl.ammo[pl.cur]--; // one round per shot, shotgun included
+  }
+  pl.lastShot = t;
+  pl.protectedUntil = 0; // shooting ends spawn protection
 
   const [ox, oy, oz] = eyeOf(pl);
   const ends = [];
@@ -654,9 +818,24 @@ function botFire(b, tp, sk) {
     dirs.push([vx + (Math.random() - 0.5) * e * 2, vy + (Math.random() - 0.5) * e, vz + (Math.random() - 0.5) * e * 2]);
   }
   b.lastShot = 0; // bots pace themselves below; don't let the shared fire-rate gate drop shots
-  handleShoot(b, { dirs });
+  handleShoot(b, { dirs }, true);
   ai.ammo--;
   if (ai.ammo <= 0) { ai.reloadUntil = now() + wp.reloadMs; ai.ammo = wp.mag; }
+}
+
+// no pathfinding: a bot that hasn't got anywhere in 3 s picks a new waypoint
+function botStuck(b, t) {
+  const ai = b.ai;
+  if (!ai.progAt) { ai.progAt = t; ai.progX = b.x; ai.progZ = b.z; return false; }
+  if (t - ai.progAt < 3000) return false;
+  const stuck = Math.hypot(b.x - ai.progX, b.z - ai.progZ) < 1;
+  ai.progAt = t; ai.progX = b.x; ai.progZ = b.z;
+  return stuck;
+}
+// outside the zone and not already heading into it: go now
+function botOutsideZone(room, b, ai) {
+  const zn = room.zone;
+  return !!zn && Math.hypot(b.x - zn.x, b.z - zn.z) > zn.r * 0.9 && Math.hypot(ai.wpX - zn.toX, ai.wpZ - zn.toZ) > zn.toR;
 }
 
 function updateBots(room, t, dt) {
@@ -676,7 +855,7 @@ function updateBots(room, t, dt) {
       if (!best) {
         let bd = 45;
         for (const p of players.values()) {
-          if (!foes(b, p) || !p.alive) continue;
+          if (!foes(b, p) || !p.alive || p.protectedUntil > t) continue;
           const d = Math.hypot(p.x - b.x, p.z - b.z);
           if (d < bd && hasLOS(b, p)) { bd = d; best = p; }
         }
@@ -699,10 +878,16 @@ function updateBots(room, t, dt) {
           const d = Math.hypot(best.x - b.x, best.z - b.z);
           b.stance = d > 12 && Math.random() < sk.crouch ? 'crouch' : 'stand';
         }
-      } else if (!ai.retreat && (t >= ai.wpUntil || Math.hypot(ai.wpX - b.x, ai.wpZ - b.z) < 2.5)) {
+      } else if (!ai.retreat && (t >= ai.wpUntil || Math.hypot(ai.wpX - b.x, ai.wpZ - b.z) < 2.5 || botStuck(b, t) || botOutsideZone(room, b, ai))) {
         b.stance = 'stand';
-        ai.wpX = (Math.random() * 2 - 1) * (map.half - 4);
-        ai.wpZ = (Math.random() * 2 - 1) * (map.half - 4);
+        if (room.zone) { // battle royale: wander inside where the zone is heading
+          const zn = room.zone, a = Math.random() * Math.PI * 2, rr = Math.random() * Math.max(5, zn.toR * 0.8);
+          ai.wpX = clamp(zn.toX + Math.cos(a) * rr, -map.half + 4, map.half - 4);
+          ai.wpZ = clamp(zn.toZ + Math.sin(a) * rr, -map.half + 4, map.half - 4);
+        } else {
+          ai.wpX = (Math.random() * 2 - 1) * (map.half - 4);
+          ai.wpZ = (Math.random() * 2 - 1) * (map.half - 4);
+        }
         ai.wpUntil = t + 8000;
       }
       // switch to the pistol if the main gun is reloading and the enemy is close
@@ -774,7 +959,7 @@ function snapshotPlayers(room) {
   const out = [];
   for (const p of room.players.values()) {
     out.push({
-      i: p.id, n: p.name, c: p.color,
+      i: p.id, n: p.name, c: p.color, sp: p.protectedUntil > now() ? 1 : 0,
       x: r2(p.x), y: r2(p.y), z: r2(p.z),
       w: r3(p.yaw), h: r3(p.pitch),
       hp: p.hp, k: p.kills, d: p.deaths,
@@ -804,6 +989,7 @@ const MIME = {
   '.json': 'application/json',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
+  '.glb': 'model/gltf-binary',
   '.ico': 'image/x-icon',
 };
 
@@ -820,7 +1006,7 @@ const server = http.createServer((req, res) => {
 
     if (pathname === '/api/rooms') { // public rooms for the menu's room browser
       const list = [...rooms.values()].filter((r) => !r.settings.private).map((r) => ({
-        code: r.code, host: (r.players.get(r.hostId) || {}).name || '?', map: MAPS[r.settings.map].name,
+        code: r.code, host: (r.players.get(r.hostId) || {}).name || '?', map: r.settings.mode === 'br' ? BR_MAP.name : MAPS[r.settings.map].name,
         mode: r.settings.mode, players: humansOf(r).length, max: r.settings.maxPlayers, phase: r.phase,
       }));
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
@@ -876,6 +1062,7 @@ function sendWelcome(p) {
     ktw: room.settings.ktw,
     mode: room.settings.mode,
     timeLeft: room.endsAt ? Math.max(0, room.endsAt - now()) : 0,
+    spectate: !p.alive,
     team: p.team,
     weapons: WEAPONS,
     gear: GEAR,
@@ -913,6 +1100,7 @@ function addHuman(room, ws, rawName) {
     p.team = room.settings.mode === 'tdm' ? p.side : null;
     if (p.team !== null) p.color = TEAM_COLORS[p.team];
     p.money = room.settings.money;
+    if (isBr(room)) { p.alive = false; p.respawnAt = Infinity; sendWelcome(p); return; } // no joining a battle royale halfway: watch
     respawn(p);
     sendWelcome(p);
   } else {
@@ -925,14 +1113,14 @@ function addHuman(room, ws, rawName) {
 function applySettings(room, m) {
   const st = room.settings;
   if (Number.isInteger(m.map) && m.map >= 0 && m.map < MAPS.length) st.map = m.map;
-  if (m.mode === 'ffa' || m.mode === 'tdm') st.mode = m.mode;
+  if (m.mode === 'ffa' || m.mode === 'tdm' || m.mode === 'br') st.mode = m.mode;
   if (Object.hasOwn(BOT_SKILLS, m.skill)) st.skill = m.skill;
   if (KTW_OPTIONS.includes(m.ktw)) st.ktw = m.ktw;
   if (OPTIONS.maxPlayers.includes(m.maxPlayers) && m.maxPlayers >= humansOf(room).length) st.maxPlayers = m.maxPlayers;
   if (Number.isInteger(m.bots) && m.bots >= 0 && m.bots <= MAX_PLAYERS - 1) st.bots = m.bots;
   st.bots = Math.min(st.bots, st.maxPlayers - 1);
   for (const k of ['time', 'money', 'respawn']) if (OPTIONS[k].includes(m[k])) st[k] = m[k];
-  for (const k of ['ff', 'private', 'vote']) if (typeof m[k] === 'boolean') st[k] = m[k];
+  for (const k of ['ff', 'private', 'vote', 'brRespawn']) if (typeof m[k] === 'boolean') st[k] = m[k];
 }
 
 wss.on('connection', (ws) => {
@@ -940,7 +1128,12 @@ wss.on('connection', (ws) => {
   ws.on('pong', () => { ws.isAlive = true; });
   ws._player = null;
 
+  ws.msgWindow = 0; ws.msgCount = 0;
   ws.on('message', (data) => {
+    // flood limit: a client sending far more than any real game needs is dropped
+    const tNow = now();
+    if (tNow - ws.msgWindow >= 1000) { ws.msgWindow = tNow; ws.msgCount = 0; }
+    if (++ws.msgCount > MAX_MSGS_PER_SEC) { ws.terminate(); return; }
     let m;
     try { m = JSON.parse(data); } catch { return; }
     if (!m || typeof m !== 'object') return;
@@ -1019,8 +1212,13 @@ wss.on('connection', (ws) => {
         let dz = (Number(m.z) || 0) - pl.z;
         const dist = Math.hypot(dx, dz);
         if (dist > maxD && dist > 0) { const s = maxD / dist; dx *= s; dz *= s; }
-        pl.x = clamp(pl.x + dx, -map.half, map.half);
-        pl.z = clamp(pl.z + dz, -map.half, map.half);
+        // no walking through walls: stop where the path first meets a box, then keep the body out of it
+        const step = Math.hypot(dx, dz);
+        if (step > 1e-6) {
+          const hit = rayBoxes2D(map, pl.x, pl.z, dx / step, dz / step, step);
+          if (hit < step) { const s = Math.max(0, hit - 0.05) / step; dx *= s; dz *= s; }
+        }
+        [pl.x, pl.z] = collide(pl.x + dx, pl.z + dz, P_RADIUS, map);
         pl.y = clamp(Number(m.y) || 0, 0, 3.5);
         pl.yaw = Number(m.yaw) || 0;
         pl.pitch = clamp(Number(m.pitch) || 0, -1.55, 1.55);
@@ -1038,6 +1236,9 @@ wss.on('connection', (ws) => {
 
       case 'shoot':
         handleShoot(pl, m);
+        break;
+      case 'reload':
+        handleReload(pl);
         break;
       case 'buy':
         handleBuy(pl, String(m.w));
@@ -1081,7 +1282,7 @@ const heartbeat = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeat));
 
 // startup self-check: every spawn point must be clear of obstacles on its map
-for (const m of MAPS) {
+for (const m of [...MAPS, BR_MAP]) {
   for (const [sx, sz] of m.spawns) {
     const [cx, cz] = collide(sx, sz, P_RADIUS, m);
     if (cx !== sx || cz !== sz) throw new Error(`Map "${m.name}": spawn ${sx},${sz} is inside an obstacle`);
@@ -1097,16 +1298,18 @@ setInterval(() => {
 
 function tickRoom(room, t, dt) {
   if (room.endsAt && t >= room.endsAt && !room.matchEnded) endMatch(room, leaderName(room));
+  const br = isBr(room);
+  if (br && !room.matchEnded) updateZone(room, t);
   for (const p of room.players.values()) {
     if (!p.alive && t >= p.respawnAt) respawn(p);
-    // health regen: 10s without damage, then +REGEN_HP every 2s (clients read hp from snapshots)
-    if (p.alive && p.hp < START_HP && t - p.lastHurtAt >= REGEN_DELAY_MS && t >= p.nextRegenAt) {
+    // health regen: 10s without damage, then +REGEN_HP every 2s (clients read hp from snapshots). Battle royale heals with med kits.
+    if (!br && p.alive && p.hp < START_HP && t - p.lastHurtAt >= REGEN_DELAY_MS && t >= p.nextRegenAt) {
       p.hp = Math.min(START_HP, p.hp + REGEN_HP);
       p.nextRegenAt = t + REGEN_EVERY_MS;
     }
   }
   updateBots(room, t, dt);
-  broadcast(room, { t: 'snap', ps: snapshotPlayers(room) });
+  broadcast(room, { t: 'snap', ps: snapshotPlayers(room), zone: br ? zoneInfo(room) : undefined });
 }
 
 function lanIps() {
@@ -1147,7 +1350,6 @@ function startTunnel() {
   process.on('SIGTERM', stop);
   return cf;
 }
-const stopTunnel = () => { try { if (cf) cf.kill(); } catch {} };
 
 server.listen(PORT, () => {
   console.log('');
@@ -1157,6 +1359,3 @@ server.listen(PORT, () => {
   console.log('');
   if (process.argv.includes('--online')) startTunnel();
 });
-
-// the desktop app (desktop/main.js) runs this server in-process
-module.exports = { server, startTunnel, stopTunnel, onlineUrl: () => tunnelUrl };
