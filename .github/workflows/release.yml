@@ -59,4 +59,10 @@ jobs:
 
           Everyone can play together: browser, Windows and Mac players can join the same room.
           EOF
-          gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "Arena FPS $GITHUB_REF_NAME" --notes-file notes.md --generate-notes
+          # re-running for the same tag updates its release instead of failing
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Arena FPS $GITHUB_REF_NAME" --notes-file notes.md --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "Arena FPS $GITHUB_REF_NAME" --notes-file notes.md --generate-notes
+          fi
