@@ -1149,7 +1149,7 @@ function tryShoot(nowT) {
 
   // local visual raycast per pellet for tracer endpoints + sparks
   const origin = camera.getWorldPosition(new THREE.Vector3());
-  const from = aiming && W.scope ? null : muzzleWorldPos();
+  const from = aiming && (W.scope || att[cur].scope) ? null : muzzleWorldPos(); // gun model hidden behind a scope: tracer from the eye
   for (const [x, y, z] of dirs) {
     const d = new THREE.Vector3(x, y, z);
     const rc = new THREE.Raycaster(origin, d, 0.1, 200);
@@ -1585,11 +1585,14 @@ function updateCamera(nowT, dt) {
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = fov; camera.updateProjectionMatrix(); }
   const scoped = aiming && alive && scopeOn() && fov < BASE_FOV / 2;
   ui.scope.classList.toggle('hidden', !scoped);
+  // 2x scope: a red-dot sight picture instead of the gun model
+  const dot = aiming && alive && att[cur].scope === 'scope2' && !W.scope && fov < BASE_FOV / 1.6;
+  scopeDot.classList.toggle('hidden', !dot);
   ui.hud.classList.toggle('aiming', aiming && alive);
   // dynamic crosshair: opens up while moving, in the air and spraying
   const spread = S.ch.dynamic ? Math.round(Math.min(14, Math.hypot(vx, vz) * 0.9 + (onGround ? 0 : 6) + sprayN * 1.2)) : 0;
   if (spread !== shownSpread) { shownSpread = spread; crosshairEl.style.setProperty('--spread', spread + 'px'); }
-  vm.visible = !scoped;
+  vm.visible = !scoped && !dot;
 
   // viewmodel: kick + bob; moves to the centre while aiming, lowers while sprinting
   vmKick *= Math.exp(-dt * 11);
@@ -1603,7 +1606,7 @@ function updateCamera(nowT, dt) {
   vm.rotation.set(vmKick * 0.9 - sprintBlend * 0.3, sprintBlend * 0.6, 0);
 }
 let aimBlend = 0, sprintBlend = 0, shownSpread = -1;
-const crosshairEl = document.getElementById('crosshair');
+const crosshairEl = document.getElementById('crosshair'), scopeDot = document.getElementById('scopeDot');
 
 function frame() {
   requestAnimationFrame(frame);
@@ -1734,7 +1737,7 @@ function renderBag() {
     if (!w) return '<div class="gunCard empty"><b>' + (i + 1) + '</b> empty</div>';
     return '<div class="gunCard' + (i === cur ? ' on' : '') + '"><div class="bagRow"><span><b>' + (i + 1) + '</b> ' + esc(WEAPONS[w].name) +
       ' <span class="dim">' + ammoBySlot[i] + ' / ' + reserveBySlot[i] + '</span></span>' + btn('Drop', { a: 'dropgun', slot: i }) + '</div>' +
-      '<div class="parts">' + PARTS.map(([p, label]) => att[i][p]
+      '<div class="parts">' + PARTS.map(([p, label]) => p === 'scope' && WEAPONS[w].scope ? '<span class="part">Built-in scope</span>' : att[i][p]
         ? btn(esc(ATTACH[att[i][p]].name) + ' ✕', { a: 'unequip', slot: i, part: p }, 'part on')
         : '<span class="part">' + label + ' —</span>').join('') + '</div></div>';
   }).join('');
@@ -1745,7 +1748,7 @@ function renderBag() {
       (heals[k] ? btn('Use', { a: 'heal', k }, 'go') + btn('Drop', { a: 'dropheal', k }) : '') + '</div>').join('') +
     '<div class="bagRow"><span>Vest ' + Math.round(armor) + ' · Helmet ' + Math.round(helm) + '</span></div>' +
     bag.map((k, j) => '<div class="bagRow"><span>' + esc(ATTACH[k]?.name || k) + '</span>' +
-      [0, 1].filter((i) => slots[i]).map((i) => btn('On gun ' + (i + 1), { a: 'equip', bag: j, slot: i }, 'go')).join('') +
+      [0, 1].filter((i) => slots[i] && !(ATTACH[k]?.part === 'scope' && WEAPONS[slots[i]].scope)).map((i) => btn('On gun ' + (i + 1), { a: 'equip', bag: j, slot: i }, 'go')).join('') +
       btn('Drop', { a: 'dropbag', bag: j }) + '</div>').join('');
 }
 $('bag').addEventListener('click', (e) => {

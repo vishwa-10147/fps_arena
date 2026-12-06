@@ -311,3 +311,8 @@ body.playing .overlay { cursor: default; }
 @media (max-width: 720px) { .bagCols { grid-template-columns: 1fr; } }
 #boostTrack { position: absolute; left: 60px; bottom: 46px; width: 220px; height: 5px; background: rgba(0,0,0,0.45); border-radius: 3px; overflow: hidden; }
 #boostBar { height: 100%; width: 0; background: linear-gradient(90deg, #ffd34d, #ff9d2e); }
+/* 2x scope sight picture: a thin ring with a red dot */
+#scopeDot { position: absolute; left: 50%; top: 50%; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%;
+  border: 2px solid rgba(20,24,28,0.75); box-shadow: 0 0 0 1px rgba(255,255,255,0.15), inset 0 0 30px rgba(0,0,0,0.35); pointer-events: none; }
+#scopeDot i { position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px 0 0 -2.5px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 6px #ff3b30; }
+#hud:has(#scopeDot:not(.hidden)) #crosshair { opacity: 0; }

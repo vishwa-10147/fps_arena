@@ -462,6 +462,8 @@ function dropAll(pl) {
   pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals();
   dropAt(pl, kinds);
 }
+// a scope is no use on a gun with its own (the sniper)
+const fits = (pl, i, k) => !!pl.slots[i] && !(ATTACH[k].part === 'scope' && WEAPONS[pl.slots[i]].scope);
 // returns false when the player can't take it (full, or already has better); the item then stays on the ground
 function giveItem(pl, k) {
   if (WEAPONS[k]) {
@@ -476,8 +478,11 @@ function giveItem(pl, k) {
     fillAmmo(pl, slot);
     dropAt(pl, spill);
   } else if (ATTACH[k]) {
-    const part = ATTACH[k].part, i = pl.cur;
-    if (pl.slots[i] && !pl.att[i][part]) pl.att[i][part] = k; // fits the gun in hand: attach straight away
+    // straight onto a gun with that part free: the one in hand first, but a real gun before the pistol
+    const part = ATTACH[k].part;
+    const i = [pl.cur, 1 - pl.cur].sort((a, b) => (pl.slots[a] === 'pistol') - (pl.slots[b] === 'pistol'))
+      .find((j) => fits(pl, j, k) && !pl.att[j][part]);
+    if (i !== undefined) pl.att[i][part] = k;
     else if (pl.bag.length < BAG_SLOTS) pl.bag.push(k);
     else return false;
   } else if (HEALS[k]) {
@@ -509,7 +514,7 @@ function handlePickup(pl, id) {
 function handleEquip(pl, bagIndex, slot) {
   if (!pl || !pl.alive || (slot !== 0 && slot !== 1) || !pl.slots[slot]) return;
   const k = pl.bag[bagIndex];
-  if (!ATTACH[k]) return;
+  if (!ATTACH[k] || !fits(pl, slot, k)) return;
   const part = ATTACH[k].part, prev = pl.att[slot][part];
   pl.bag.splice(bagIndex, 1);
   pl.att[slot][part] = k;
