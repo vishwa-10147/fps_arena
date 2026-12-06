@@ -53,6 +53,9 @@
 
   <div id="banner"></div>
   <div id="matchTimer" class="hidden"></div>
+  <div id="brBar" class="hidden"><span id="brAlive"></span><span id="brZone"></span></div>
+  <div id="zoneWarn" class="hidden">OUTSIDE THE ZONE — get inside the blue wall</div>
+  <canvas id="minimap" class="hidden" width="180" height="180" aria-label="Minimap"></canvas>
   <div id="protectTag">SPAWN PROTECTION — ends when you shoot</div>
   <div id="chat">
     <div id="chatLog" class="chatLog"></div>
@@ -99,7 +102,7 @@
       </div>
       <div id="lobbySettings">
         <h3>MATCH <span id="hostNote" class="dim"></span></h3>
-        <label>Mode <select id="setMode"><option value="ffa">Free-for-all</option><option value="tdm">Team deathmatch</option></select></label>
+        <label>Mode <select id="setMode"><option value="ffa">Free-for-all</option><option value="tdm">Team deathmatch</option><option value="br">Battle royale</option></select></label>
         <label>Kills to win <select id="setKtw"></select></label>
         <label>Bots <select id="setBots"></select></label>
         <label>Bot skill <select id="setSkill"></select></label>
@@ -110,9 +113,11 @@
         <label class="chk">Friendly fire (team mode) <input type="checkbox" id="setFF"></label>
         <label class="chk">Private (hidden from room list) <input type="checkbox" id="setPrivate"></label>
         <label class="chk">Players vote for the map <input type="checkbox" id="setVote"></label>
+        <label class="chk">Respawns until the 4th zone shrink <input type="checkbox" id="setBrRespawn"></label>
       </div>
     </div>
     <h3 class="mapHead">MAP <span id="mapNote" class="dim"></span></h3>
+    <p id="brNote" class="dim small hidden">Battle royale is played on <b>Outlands</b>, a 400 × 400 m open map. A safe zone shrinks over about 8 minutes and hurts anyone outside it. Last one standing wins.</p>
     <div id="mapCards"></div>
     <div id="lobbyChatLog" class="chatLog"></div>
     <input id="lobbyChatInput" class="field chatInput" maxlength="120" placeholder="Chat with the room (Enter to send)" autocomplete="off" aria-label="Lobby chat">
@@ -136,7 +141,8 @@
   <div class="panel small">
     <h2>ELIMINATED</h2>
     <p id="killerLine"></p>
-    <p class="dim">Respawning in <span id="respawnTimer"></span>&hellip;</p>
+    <p id="respawnLine" class="dim">Respawning in <span id="respawnTimer"></span>&hellip;</p>
+    <p id="placeLine" class="dim hidden"></p>
   </div>
 </div>
 

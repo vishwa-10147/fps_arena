@@ -273,3 +273,13 @@ body.playing .overlay { cursor: default; }
 #protectTag { display: none; position: absolute; top: 30%; left: 50%; transform: translateX(-50%); padding: 4px 12px; border-radius: 6px;
   background: rgba(90,182,255,0.25); color: #bfe2ff; font: 700 13px "Segoe UI", sans-serif; letter-spacing: 1px; }
 #hud.protected #protectTag { display: block; }
+
+/* battle royale HUD */
+#brBar { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; }
+#brBar span { padding: 4px 12px; border-radius: 8px; background: rgba(0,0,0,0.45); font: 700 15px "Segoe UI", sans-serif; color: #e8edf2; }
+#brZone.shrink { color: #7cc4ff; }
+#zoneWarn { position: absolute; top: 58px; left: 50%; transform: translateX(-50%); padding: 5px 14px; border-radius: 8px;
+  background: rgba(40,110,220,0.55); color: #fff; font: 700 14px "Segoe UI", sans-serif; letter-spacing: 1px; }
+#hud.outside #vignette { opacity: 0.9; box-shadow: inset 0 0 160px 40px rgba(40,120,255,0.45); }
+#minimap { position: absolute; top: 40px; left: 22px; width: 180px; height: 180px; border-radius: 10px;
+  border: 2px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.35); }
