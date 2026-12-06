@@ -1,0 +1,1094 @@
+/* ============================================================================
+ * ARENA FPS — game server
+ * Serves the static client (public/) + three.js (node_modules) over HTTP,
+ * and runs the multiplayer game over WebSocket (ws).
+ *
+ * Model: clients own their movement (validated/clamped here), the server owns
+ * hit detection, damage, kills, respawns and bots. 20 Hz snapshots.
+ * ==========================================================================*/
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const THREE_BUILD = path.join(__dirname, 'node_modules', 'three', 'build');
+const THREE_ADDONS = path.join(__dirname, 'node_modules', 'three', 'examples', 'jsm');
+
+/* ---------------------------------------------------------------- constants */
+const TICK_MS = 50;               // snapshot rate (20 Hz)
+const CEIL = 20;                  // rays stop at this height
+const P_RADIUS = 0.5;             // player capsule radius (XZ)
+const EYE = 1.6;                  // eye height above feet
+const MOVE_SPEED = 7.5;           // units/s (used for validation + bots)
+const RESPAWN_MS = 3000;
+const START_HP = 100;
+const KILLS_TO_WIN = Number(process.env.KILLS_TO_WIN) || 15; // default for new rooms; env override is for quick testing
+const KTW_OPTIONS = [5, 10, 15, 20, 30, 50];
+const MAX_PLAYERS = 12;           // per room, bots included
+const TEAM_COLORS = [0xff5a5a, 0x5ab6ff]; // team deathmatch: red, blue
+
+const COLORS = [0xff5a5a, 0x5ab6ff, 0xffd25a, 0x7dff8a, 0xd28aff, 0x5affd2, 0xff8a5a, 0xffffff, 0x8a9bff, 0xff5ad2];
+const BOT_NAMES = ['REX', 'IVY', 'MAV', 'NOVA', 'JINX', 'KOBALT', 'ONYX', 'PIKA'];
+
+/* ----------------------------------------------------------------- weapons */
+// Sent to clients in the welcome message.
+//  body/head   damage to chest / head (stomach ×1.25, legs ×0.75 — see ZONE_MULT)
+//  fireMs      time between shots        mag/reserve  rounds in a magazine / spare rounds
+//  spread      random aim cone (rad)     recoil       [upward kick, sideways wobble] per shot (client spray pattern)
+//  zoom        aim-down-sights zoom      range        [full damage until, min damage from, min multiplier]
+//  armorPen    share of damage that still reaches hp through armor
+//  pen         thickest wall (m) a bullet can go through; penMult = damage kept per wall
+//  pellets     shotgun: rays per shot
+const WEAPONS = {
+  pistol:  { name: 'Pistol',        price: 0,    body: 20, head: 50,  fireMs: 200,  mag: 12,  reserve: 48,  reloadMs: 1200, spread: 0.010, auto: false, recoil: [0.022, 0.008], zoom: 1.25, range: [15, 45, 0.6],  armorPen: 0.5,  pen: 0 },
+  deagle:  { name: 'Heavy Pistol',  price: 700,  body: 45, head: 120, fireMs: 420,  mag: 7,   reserve: 35,  reloadMs: 1800, spread: 0.012, auto: false, recoil: [0.06, 0.015],  zoom: 1.35, range: [25, 60, 0.75], armorPen: 0.9,  pen: 1.0, penMult: 0.5 },
+  smg:     { name: 'SMG',           price: 600,  body: 15, head: 34,  fireMs: 70,   mag: 32,  reserve: 96,  reloadMs: 1500, spread: 0.022, auto: true,  recoil: [0.007, 0.009], zoom: 1.3,  range: [10, 35, 0.55], armorPen: 0.55, pen: 0 },
+  shotgun: { name: 'Shotgun',       price: 900,  body: 13, head: 26,  fireMs: 850,  mag: 7,   reserve: 28,  reloadMs: 2400, spread: 0.065, auto: false, recoil: [0.05, 0.01],   zoom: 1.15, range: [5, 18, 0.15],  armorPen: 0.6,  pen: 0, pellets: 8 },
+  rifle:   { name: 'Assault Rifle', price: 1000, body: 24, head: 60,  fireMs: 105,  mag: 30,  reserve: 90,  reloadMs: 1800, spread: 0.012, auto: true,  recoil: [0.013, 0.005], zoom: 1.6,  range: [30, 80, 0.8],  armorPen: 0.75, pen: 1.2, penMult: 0.55 },
+  lmg:     { name: 'LMG',           price: 1800, body: 26, head: 55,  fireMs: 90,   mag: 100, reserve: 200, reloadMs: 4200, spread: 0.020, auto: true,  recoil: [0.011, 0.009], zoom: 1.4,  range: [25, 70, 0.75], armorPen: 0.8,  pen: 1.4, penMult: 0.6 },
+  sniper:  { name: 'Sniper',        price: 1500, body: 90, head: 200, fireMs: 1250, mag: 5,   reserve: 20,  reloadMs: 2600, spread: 0.060, auto: false, recoil: [0.07, 0.012],  zoom: 4.5,  range: [0, 0, 1],      armorPen: 0.95, pen: 2.6, penMult: 0.7, scope: true },
+};
+// equipment in the buy menu (not guns)
+const GEAR = {
+  kevlar: { name: 'Kevlar Vest',     price: 400 },
+  helmet: { name: 'Kevlar + Helmet', price: 650 },
+  ammo:   { name: 'Ammo refill',     price: 100 },
+};
+const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
+const MAX_PEN_WALLS = 2;
+
+// eye height and hit zones per stance: [part, height, radius, forward offset]. Prone zones lie along the facing.
+// Client mirrors eye height and poses the model to match.
+const STANCES = {
+  stand:  { eye: 1.6,  zones: [['head', 1.55, 0.3, 0], ['chest', 1.15, 0.34, 0], ['stomach', 0.8, 0.32, 0], ['legs', 0.38, 0.3, 0]] },
+  crouch: { eye: 1.05, zones: [['head', 1.0, 0.3, 0], ['chest', 0.75, 0.32, 0], ['stomach', 0.52, 0.3, 0], ['legs', 0.25, 0.3, 0]] },
+  prone:  { eye: 0.45, zones: [['head', 0.32, 0.3, 0.75], ['chest', 0.32, 0.38, 0.2], ['stomach', 0.32, 0.35, -0.2], ['legs', 0.3, 0.3, -0.6]] },
+};
+const LEAN_OFFSET = 0.45; // how far Q/E lean moves the head sideways (m)
+const REGEN_DELAY_MS = 10000;     // no damage for this long → start healing
+const REGEN_EVERY_MS = 2000;      // +REGEN_HP each interval, up to START_HP
+const REGEN_HP = 10;
+const START_MONEY = Number(process.env.START_MONEY) || 800; // env override is for quick testing
+const KILL_REWARD = 300;
+const HEAD_BONUS = 100;
+const MAX_MONEY = 9000;
+
+/* -------------------------------------------------------------------- maps */
+// Obstacles: x/z center, w/d footprint, h height, c color. Crates are c = CRATE (client textures them).
+// Maps rotate each match. Spawns are checked against the boxes at startup.
+const CRATE = 0xa4713d, COVER = 0x7d8a99, PILLAR = 0x6e7b8a;
+const crate = (x, z, s = 2.4) => ({ x, z, w: s, d: s, h: s, c: CRATE });
+const MAPS = [
+  {
+    name: 'Arena', half: 30, wallH: 6,
+    theme: { ground: ['#76836a', '#6c7961'], wall: 0x7a8592, skyTop: 0x3f7fc4, haze: 0xb9cde0 },
+    spawns: [[24, 0], [-24, 0], [0, 24], [0, -24], [24, 24], [-24, 24], [24, -24], [-24, -24]],
+    boxes: [
+      { x: 0, z: 0, w: 6, d: 6, h: 3.2, c: 0x8a5a44 },   // central structure
+      { x: 0, z: 0, w: 2, d: 2, h: 6, c: 0x6e4636 },
+      { x: -18, z: -18, w: 10, d: 2, h: 3, c: COVER },   // corner Ls
+      { x: -18, z: -14, w: 2, d: 6, h: 3, c: COVER },
+      { x: 18, z: 18, w: 10, d: 2, h: 3, c: COVER },
+      { x: 18, z: 14, w: 2, d: 6, h: 3, c: COVER },
+      { x: 18, z: -18, w: 2, d: 10, h: 3, c: COVER },
+      { x: 14, z: -18, w: 6, d: 2, h: 3, c: COVER },
+      { x: -18, z: 18, w: 2, d: 10, h: 3, c: COVER },
+      { x: -14, z: 18, w: 6, d: 2, h: 3, c: COVER },
+      { x: 14, z: 0, w: 1, d: 8, h: 3, c: COVER },       // mid walls
+      { x: -14, z: 0, w: 1, d: 8, h: 3, c: COVER },
+      { x: 0, z: 12, w: 8, d: 1, h: 3, c: COVER },
+      { x: 0, z: -12, w: 8, d: 1, h: 3, c: COVER },
+      crate(-10, 4), crate(10, -4), crate(8, 12), crate(-8, -12),
+      { x: -22, z: 0, w: 2, d: 2, h: 5, c: PILLAR },
+      { x: 22, z: 0, w: 2, d: 2, h: 5, c: PILLAR },
+      { x: 0, z: -22, w: 2, d: 2, h: 5, c: PILLAR },
+      { x: 0, z: 22, w: 2, d: 2, h: 5, c: PILLAR },
+    ],
+  },
+  {
+    name: 'Warehouse', half: 24, wallH: 8,
+    theme: { ground: ['#6b6660', '#625d57'], wall: 0x6d665e, skyTop: 0x2d3c55, haze: 0x8d8f9a },
+    spawns: [[21, 21], [-21, -21], [21, -21], [-21, 21], [21, 0], [-21, 0], [0, 21], [0, -21]],
+    boxes: [
+      { x: -12, z: -4, w: 2, d: 14, h: 4.5, c: 0x5d6670 }, // shelving rows
+      { x: 12, z: 4, w: 2, d: 14, h: 4.5, c: 0x5d6670 },
+      { x: -4, z: 12, w: 14, d: 2, h: 4.5, c: 0x5d6670 },
+      { x: 4, z: -12, w: 14, d: 2, h: 4.5, c: 0x5d6670 },
+      crate(0, 0, 3), crate(-5, -5), crate(5, 5), crate(-18, 10), crate(18, -10),
+      crate(-6, 18), crate(6, -18), crate(17, 17, 3), crate(-17, -17, 3),
+      { x: 8, z: 0, w: 1.5, d: 1.5, h: 8, c: PILLAR },
+      { x: -8, z: 0, w: 1.5, d: 1.5, h: 8, c: PILLAR },
+      { x: 0, z: 8, w: 1.5, d: 1.5, h: 8, c: PILLAR },
+      { x: 0, z: -8, w: 1.5, d: 1.5, h: 8, c: PILLAR },
+    ],
+  },
+  {
+    name: 'Long Yard', half: 40, wallH: 6,
+    theme: { ground: ['#a39a7a', '#968e70'], wall: 0x9a8f7a, skyTop: 0x4a8fd6, haze: 0xd8d2bf },
+    spawns: [[37, 37], [-37, -37], [37, -37], [-37, 37], [38, 0], [-38, 0], [0, 37], [0, -37]],
+    boxes: [
+      { x: 0, z: -12, w: 40, d: 1.2, h: 4, c: COVER },   // long lane walls
+      { x: 0, z: 12, w: 40, d: 1.2, h: 4, c: COVER },
+      { x: -10, z: 0, w: 2, d: 6, h: 2.2, c: COVER },
+      { x: 10, z: 0, w: 2, d: 6, h: 2.2, c: COVER },
+      { x: -26, z: 0, w: 1, d: 10, h: 3, c: COVER },     // sniper nests
+      { x: 26, z: 0, w: 1, d: 10, h: 3, c: COVER },
+      { x: 0, z: -26, w: 6, d: 2, h: 2.5, c: COVER },
+      { x: 0, z: 26, w: 6, d: 2, h: 2.5, c: COVER },
+      { x: -34, z: 0, w: 3, d: 3, h: 6, c: PILLAR },
+      { x: 34, z: 0, w: 3, d: 3, h: 6, c: PILLAR },
+      crate(0, 0, 3), crate(-28, -24), crate(28, 24), crate(-28, 24), crate(28, -24),
+    ],
+  },
+];
+const mapPayload = (room) => ({
+  mapName: room.map.name, boxes: room.map.boxes, theme: room.map.theme,
+  arena: { half: room.map.half, wallH: room.map.wallH, ceil: CEIL },
+});
+
+/* ------------------------------------------------------------------- rooms */
+// Each room is its own lobby + match. Everything game-related lives on the room; a player knows its room.
+const rooms = new Map(); // code -> room
+let nextId = 1;
+
+function makeRoom() {
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let code;
+  do { code = Array.from({ length: 4 }, () => A[Math.floor(Math.random() * A.length)]).join(''); } while (rooms.has(code));
+  const room = {
+    code, players: new Map(), hostId: null, phase: 'lobby',
+    settings: { map: 0, mode: 'ffa', skill: 'normal', ktw: KILLS_TO_WIN, bots: 3 },
+    map: MAPS[0], matchEnded: false, teamKills: [0, 0], nextColor: 0, endTimer: null,
+  };
+  rooms.set(code, room);
+  return room;
+}
+const humansOf = (room) => [...room.players.values()].filter((p) => !p.isBot);
+// friendly fire is off in team mode: teammates are not targets (bullets pass through them)
+const foes = (a, b) => a !== b && (a.team === null || a.team !== b.team);
+const smallerTeam = (room) => {
+  const n = [0, 0];
+  for (const p of room.players.values()) n[p.side]++;
+  return n[0] <= n[1] ? 0 : 1;
+};
+
+const now = () => Date.now();
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+function lerpAngle(a, b, t) {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+const angleDiff = (a, b) => {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+};
+
+/* ------------------------------------------------------------- collision  */
+/* Circle (player) vs axis-aligned boxes in XZ. Mirrored in public/client.js */
+function collide(x, z, r, m) {
+  for (const b of m.boxes) {
+    const minX = b.x - b.w / 2, maxX = b.x + b.w / 2;
+    const minZ = b.z - b.d / 2, maxZ = b.z + b.d / 2;
+    const cx = clamp(x, minX, maxX);
+    const cz = clamp(z, minZ, maxZ);
+    const dx = x - cx, dz = z - cz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= r * r) continue;
+    if (d2 > 1e-9) {
+      const d = Math.sqrt(d2);
+      x = cx + (dx / d) * r;
+      z = cz + (dz / d) * r;
+    } else {
+      // center inside the box: push out through the nearest face
+      const dl = x - minX, dr = maxX - x, dn = z - minZ, df = maxZ - z;
+      const mn = Math.min(dl, dr, dn, df);
+      if (mn === dl) x = minX - r;
+      else if (mn === dr) x = maxX + r;
+      else if (mn === dn) z = minZ - r;
+      else z = maxZ + r;
+    }
+  }
+  return [clamp(x, -m.half + r, m.half - r), clamp(z, -m.half + r, m.half - r)];
+}
+
+/* 2D ray vs arena + boxes; returns distance to first hit (or maxD) */
+function rayBoxes2D(map, ox, oz, dx, dz, maxD) {
+  let best = maxD;
+  if (dx > 1e-9) best = Math.min(best, (map.half - ox) / dx);
+  else if (dx < -1e-9) best = Math.min(best, (-map.half - ox) / dx);
+  if (dz > 1e-9) best = Math.min(best, (map.half - oz) / dz);
+  else if (dz < -1e-9) best = Math.min(best, (-map.half - oz) / dz);
+  for (const b of map.boxes) {
+    const t = rayAABB2D(ox, oz, dx, dz, b.x - b.w / 2, b.x + b.w / 2, b.z - b.d / 2, b.z + b.d / 2);
+    if (t !== null && t < best) best = t;
+  }
+  return Math.max(0, best);
+}
+
+function rayAABB2D(ox, oz, dx, dz, minX, maxX, minZ, maxZ) {
+  let tmin = 0, tmax = Infinity;
+  if (Math.abs(dx) < 1e-9) { if (ox < minX || ox > maxX) return null; }
+  else {
+    let t1 = (minX - ox) / dx, t2 = (maxX - ox) / dx;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+  }
+  if (Math.abs(dz) < 1e-9) { if (oz < minZ || oz > maxZ) return null; }
+  else {
+    let t1 = (minZ - oz) / dz, t2 = (maxZ - oz) / dz;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+  }
+  if (tmax < tmin || tmax < 0) return null;
+  return tmin >= 0 ? tmin : null;
+}
+
+/* 3D ray vs sphere; returns hit distance or null */
+function raySphere(ox, oy, oz, dx, dy, dz, cx, cy, cz, r) {
+  const lx = cx - ox, ly = cy - oy, lz = cz - oz;
+  const tca = lx * dx + ly * dy + lz * dz;
+  if (tca < 0) return null;
+  const d2 = lx * lx + ly * ly + lz * lz - tca * tca;
+  if (d2 > r * r) return null;
+  const t = tca - Math.sqrt(r * r - d2);
+  return t >= 0 ? t : 0;
+}
+
+/* ---------------------------------------------------------------- players */
+function makePlayer(room, name, color, ws, isBot) {
+  return {
+    id: (isBot ? 'b' : 'p') + (nextId++),
+    name, color, ws, isBot, room,
+    team: null, side: 0, ready: false, // side = team picked in the lobby; team = side in team mode, else null
+    lastChatAt: 0,
+    x: 0, y: 0, z: 0, yaw: 0, pitch: 0,
+    hp: START_HP, alive: true,
+    kills: 0, deaths: 0,
+    lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0,
+    money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
+    armor: 0, helmet: false, ammoRefills: 0,
+    stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
+    ai: isBot ? { target: null, nextThink: 0, wpX: 0, wpZ: 0, wpUntil: 0, strafe: 1, strafeUntil: 0, nextShot: 0,
+      errYaw: 0, errPitch: 0, ammo: 0, reloadUntil: 0, burst: 0, retreat: false, seenAt: 0 } : null,
+  };
+}
+
+function spawnPointFor(self) {
+  const { map, players } = self.room;
+  let best = map.spawns[0], bestScore = -1;
+  for (const [sx, sz] of map.spawns) {
+    let score = Infinity;
+    for (const p of players.values()) {
+      if (!foes(self, p) || !p.alive) continue; // spawn away from enemies
+      score = Math.min(score, Math.hypot(p.x - sx, p.z - sz));
+    }
+    if (score === Infinity) score = Math.random() * 10; // empty arena: randomize
+    if (score > bestScore) { bestScore = score; best = [sx, sz]; }
+  }
+  return best;
+}
+
+function respawn(pl) {
+  const [x, z] = spawnPointFor(pl);
+  pl.x = x; pl.y = 0; pl.z = z;
+  pl.yaw = Math.atan2(x, z); // face the center (forward = -sin, -cos)
+  pl.pitch = 0;
+  pl.hp = START_HP;
+  pl.alive = true;
+  pl.respawnAt = 0;
+  pl.spawnedAt = now();
+  pl.stance = 'stand'; pl.lean = 0;
+  // bought guns and armor are lost on death
+  pl.slots = ['pistol', null];
+  pl.cur = 0;
+  pl.armor = 0; pl.helmet = false;
+  if (pl.isBot) botBuy(pl);
+  broadcast(pl.room, { t: 'respawn', id: pl.id, x: r2(x), y: 0, z: r2(z), hp: START_HP });
+  sendInv(pl);
+}
+
+const weaponOf = (pl) => WEAPONS[pl.slots[pl.cur]] || WEAPONS.pistol;
+function sendInv(pl) {
+  if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills });
+}
+
+function handleBuy(pl, w) {
+  if (!pl || !pl.alive) return;
+  const gear = GEAR[w], wp = WEAPONS[w];
+  if (!gear && !wp) return;
+  const owned = wp ? pl.slots.indexOf(w) : -1;
+  if (owned >= 0) { pl.cur = owned; return sendInv(pl); }
+  if (w === 'kevlar' && pl.armor >= 100) return send(pl.ws, { t: 'buyfail', why: 'Armor is already full' });
+  if (w === 'helmet' && pl.armor >= 100 && pl.helmet) return send(pl.ws, { t: 'buyfail', why: 'Already have kevlar + helmet' });
+  const price = (gear || wp).price;
+  if (pl.money < price) return send(pl.ws, { t: 'buyfail', why: 'Not enough money' });
+  pl.money -= price;
+  if (w === 'kevlar') pl.armor = 100;
+  else if (w === 'helmet') { pl.armor = 100; pl.helmet = true; }
+  else if (w === 'ammo') pl.ammoRefills++; // client refills its reserve when this counter changes
+  else {
+    const empty = pl.slots.indexOf(null);
+    const slot = empty >= 0 ? empty : pl.cur; // both full: replace the gun in hand
+    pl.slots[slot] = w;
+    pl.cur = slot;
+  }
+  sendInv(pl);
+}
+
+function handleSwitch(pl, slot) {
+  if (!pl || (slot !== 0 && slot !== 1) || !pl.slots[slot]) return;
+  pl.cur = slot;
+  sendInv(pl);
+}
+
+// lobby -> match: apply settings, add bots, spawn everyone and send each human the world
+function startMatch(room) {
+  if (room.phase !== 'lobby') return; // Start and the last Ready can arrive together
+  const st = room.settings;
+  room.phase = 'playing';
+  room.map = MAPS[st.map];
+  room.matchEnded = false;
+  room.teamKills = [0, 0];
+  for (const p of room.players.values()) {
+    p.team = st.mode === 'tdm' ? p.side : null;
+    if (p.team !== null) p.color = TEAM_COLORS[p.team];
+    p.kills = 0; p.deaths = 0; p.money = START_MONEY; p.ammoRefills = 0;
+  }
+  const want = Math.min(st.bots, MAX_PLAYERS - room.players.size);
+  for (let i = 0; i < want; i++) addBot(room);
+  for (const p of room.players.values()) {
+    if (p.isBot) continue;
+    respawn(p);
+    sendWelcome(p);
+  }
+}
+
+// match over: drop bots, unready everyone, rotate the map and show the lobby again
+function backToLobby(room) {
+  room.endTimer = null;
+  if (!rooms.has(room.code)) return;
+  for (const p of [...room.players.values()]) {
+    if (p.isBot) room.players.delete(p.id);
+    else { p.ready = false; p.alive = false; p.team = null; p.color = COLORS[room.nextColor++ % COLORS.length]; }
+  }
+  room.settings.map = (room.settings.map + 1) % MAPS.length;
+  room.phase = 'lobby';
+  room.matchEnded = false;
+  sendLobby(room);
+}
+
+function kill(victim, killer, head) {
+  const room = victim.room;
+  victim.alive = false;
+  victim.hp = 0;
+  victim.deaths++;
+  victim.respawnAt = now() + RESPAWN_MS;
+  if (killer && killer !== victim) {
+    killer.kills++;
+    killer.money = Math.min(MAX_MONEY, killer.money + KILL_REWARD + (head ? HEAD_BONUS : 0));
+    sendInv(killer);
+    if (killer.team !== null) room.teamKills[killer.team]++;
+    const score = killer.team !== null ? room.teamKills[killer.team] : killer.kills;
+    if (!room.matchEnded && score >= room.settings.ktw) {
+      room.matchEnded = true;
+      const name = killer.team !== null ? (killer.team ? 'BLUE TEAM' : 'RED TEAM') : killer.name;
+      broadcast(room, { t: 'winner', name, next: MAPS[(room.settings.map + 1) % MAPS.length].name });
+      room.endTimer = setTimeout(() => backToLobby(room), 5000);
+    }
+  }
+  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : 'the arena', head: !!head, w: killer ? killer.slots[killer.cur] : null });
+}
+
+/* ---------------------------------------------------------------- shooting */
+// 3D ray vs box (floor to box height); returns [tEnter, tExit] or null
+function rayBox3D(ox, oy, oz, dx, dy, dz, b) {
+  let t0 = 0, t1 = Infinity;
+  const axes = [[ox, dx, b.x - b.w / 2, b.x + b.w / 2], [oy, dy, 0, b.h], [oz, dz, b.z - b.d / 2, b.z + b.d / 2]];
+  for (const [o, d, lo, hi] of axes) {
+    if (Math.abs(d) < 1e-9) { if (o < lo || o > hi) return null; continue; }
+    let ta = (lo - o) / d, tb = (hi - o) / d;
+    if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+    t0 = Math.max(t0, ta); t1 = Math.min(t1, tb);
+    if (t1 < t0) return null;
+  }
+  return [t0, t1];
+}
+
+// where a player's lean puts their head/chest (sideways from their facing), and where they shoot from
+function leanShift(p) {
+  const rx = Math.cos(p.yaw), rz = -Math.sin(p.yaw); // right vector for forward = (-sin, -cos)
+  return [rx * p.lean * LEAN_OFFSET, rz * p.lean * LEAN_OFFSET];
+}
+function eyeOf(p) {
+  const [lx, lz] = leanShift(p);
+  return [p.x + lx, p.y + STANCES[p.stance].eye, p.z + lz];
+}
+
+// One bullet: walls first (with penetration), then the closest player zone in front of the blocking wall.
+// Returns { end:[x,y,z], victim, part, dmg }.
+function traceBullet(pl, wp, ox, oy, oz, dx, dy, dz) {
+  const { map, players } = pl.room;
+  // hard limits: arena edge, floor, ceiling
+  let limit = 200;
+  if (dx > 1e-9) limit = Math.min(limit, (map.half - ox) / dx); else if (dx < -1e-9) limit = Math.min(limit, (-map.half - ox) / dx);
+  if (dz > 1e-9) limit = Math.min(limit, (map.half - oz) / dz); else if (dz < -1e-9) limit = Math.min(limit, (-map.half - oz) / dz);
+  if (dy < -1e-6) limit = Math.min(limit, -oy / dy);
+  if (dy > 1e-6) limit = Math.min(limit, (CEIL - oy) / dy);
+
+  // obstacles along the ray, nearest first; thin enough ones are shot through with reduced damage
+  const walls = [];
+  for (const b of map.boxes) {
+    const hit = rayBox3D(ox, oy, oz, dx, dy, dz, b);
+    if (hit && hit[0] < limit) walls.push(hit);
+  }
+  walls.sort((p, q) => p[0] - q[0]);
+  const passed = []; // [tExit, powerAfter]
+  let power = 1, stopT = limit;
+  for (const [t0, t1] of walls) {
+    if (passed.length < MAX_PEN_WALLS && wp.pen && t1 - t0 <= wp.pen) { power *= wp.penMult; passed.push([t0, power]); continue; }
+    stopT = t0; break;
+  }
+
+  // closest hit zone of any other player before stopT
+  let bestT = stopT, victim = null, part = null;
+  for (const p of players.values()) {
+    if (!foes(pl, p) || !p.alive) continue;
+    const [lx, lz] = leanShift(p);
+    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+    for (const [zone, h, r, fwd] of STANCES[p.stance].zones) {
+      const lean = zone === 'head' || zone === 'chest' ? 1 : 0.4; // upper body leans most
+      const cx = p.x + fx * fwd + lx * lean, cz = p.z + fz * fwd + lz * lean;
+      const t = raySphere(ox, oy, oz, dx, dy, dz, cx, p.y + h, cz, r);
+      if (t !== null && t < bestT) { bestT = t; victim = p; part = zone; }
+    }
+  }
+  let dmg = 0;
+  if (victim) {
+    // walls passed before the hit point reduce damage
+    let pw = 1;
+    for (const [tEnter, after] of passed) if (tEnter < bestT) pw = after;
+    const [near, far, minMult] = wp.range;
+    const fall = far > near ? 1 - clamp((bestT - near) / (far - near), 0, 1) * (1 - minMult) : 1;
+    dmg = (part === 'head' ? wp.head : wp.body * ZONE_MULT[part]) * fall * pw;
+  }
+  return { end: [r2(ox + dx * bestT), r2(oy + dy * bestT), r2(oz + dz * bestT)], victim, part, dmg };
+}
+
+// armor soaks part of chest/stomach damage (and head damage with a helmet), wearing down as it does
+function applyDamage(victim, dmg, part, wp) {
+  let hpDmg = dmg;
+  const covered = part === 'chest' || part === 'stomach' || (part === 'head' && victim.helmet);
+  if (victim.armor > 0 && covered) {
+    hpDmg = dmg * wp.armorPen;
+    victim.armor = Math.max(0, victim.armor - (dmg - hpDmg));
+    if (victim.armor === 0) victim.helmet = false;
+  }
+  return Math.max(1, Math.round(hpDmg));
+}
+
+function handleShoot(pl, msg) {
+  if (!pl || !pl.alive || pl.room.matchEnded) return;
+  const t = now();
+  const wp = weaponOf(pl);
+  // shortcut: only fire rate is enforced here; ammo/reload are trusted to the client. Track ammo server-side if cheating matters.
+  if (t - pl.lastShot < wp.fireMs * 0.8) return; // 20% slack for network jitter
+  pl.lastShot = t;
+
+  // one direction per pellet (shotgun) or a single dir
+  const raw = Array.isArray(msg.dirs) ? msg.dirs.slice(0, wp.pellets || 1) : [msg.dir];
+  const dirs = [];
+  for (const d of raw) {
+    if (!Array.isArray(d)) continue;
+    let dx = Number(d[0]) || 0, dy = Number(d[1]) || 0, dz = Number(d[2]) || 0;
+    const L = Math.hypot(dx, dy, dz);
+    if (!isFinite(L) || L < 1e-6) continue;
+    dirs.push([dx / L, dy / L, dz / L]);
+  }
+  if (!dirs.length) return;
+
+  const [ox, oy, oz] = eyeOf(pl);
+  const ends = [];
+  const dmgBy = new Map(); // victim -> { dmg, head }
+  for (const [dx, dy, dz] of dirs) {
+    const r = traceBullet(pl, wp, ox, oy, oz, dx, dy, dz);
+    ends.push(r.end);
+    if (r.victim) {
+      const e = dmgBy.get(r.victim) || { hp: 0, head: false, part: r.part };
+      e.hp += applyDamage(r.victim, r.dmg, r.part, wp);
+      if (r.part === 'head') { e.head = true; e.part = 'head'; }
+      dmgBy.set(r.victim, e);
+    }
+  }
+  broadcast(pl.room, { t: 'shot', id: pl.id, o: [r2(ox), r2(oy), r2(oz)], p: ends[0], ps: ends.length > 1 ? ends : undefined, k: dmgBy.size > 0, w: pl.slots[pl.cur] });
+
+  for (const [victim, e] of dmgBy) {
+    if (!victim.alive) continue;
+    victim.hp -= e.hp;
+    victim.lastHurtAt = t;
+    victim.nextRegenAt = 0;
+    if (victim.isBot) victim.ai.target = victim.ai.target || pl; // bots turn toward whoever shot them
+    if (pl.ws) send(pl.ws, { t: 'hitc', part: e.part, dmg: e.hp });
+    if (victim.ws) send(victim.ws, { t: 'hurt', dmg: e.hp, hp: Math.max(0, victim.hp), armor: Math.round(victim.armor), helmet: victim.helmet, by: pl.name, from: [r2(pl.x), r2(pl.z)] });
+    if (victim.hp <= 0) kill(victim, pl, e.head);
+  }
+}
+/* -------------------------------------------------------------------- bots */
+function botName(room) {
+  for (const n of BOT_NAMES) {
+    if (![...room.players.values()].some((p) => p.name === 'BOT ' + n)) return 'BOT ' + n;
+  }
+  return 'BOT ' + nextId;
+}
+
+// team mode: bots join the smaller team
+function addBot(room) {
+  const b = makePlayer(room, botName(room), COLORS[room.nextColor++ % COLORS.length], null, true);
+  if (room.settings.mode === 'tdm') { b.team = b.side = smallerTeam(room); b.color = TEAM_COLORS[b.team]; }
+  room.players.set(b.id, b);
+  respawn(b);
+  return b;
+}
+
+function hasLOS(from, to) {
+  const dx = to.x - from.x, dz = to.z - from.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.001) return true;
+  const t = rayBoxes2D(from.room.map, from.x, from.z, dx / dist, dz / dist, dist);
+  return t >= dist - 0.05;
+}
+
+
+// difficulty: aim error (rad), reaction before first shot, pause between bursts, burst length, crouch chance
+const BOT_SKILLS = {
+  easy:   { err: 0.16, react: 700, gap: [700, 1300], burst: [1, 2], crouch: 0.1, cover: 0.3 },
+  normal: { err: 0.09, react: 400, gap: [450, 900],  burst: [2, 4], crouch: 0.3, cover: 0.6 },
+  hard:   { err: 0.045, react: 220, gap: [250, 550], burst: [3, 6], crouch: 0.5, cover: 0.9 },
+};
+
+// bots shop like players: best gun they can afford, then armor with what's left
+function botBuy(b) {
+  const prefs = b.room.settings.skill === 'hard' ? ['lmg', 'rifle', 'sniper', 'shotgun', 'smg', 'deagle'] : ['rifle', 'shotgun', 'smg', 'deagle'];
+  for (const w of prefs) {
+    if (w === 'sniper' && Math.random() < 0.6) continue; // only some bots snipe
+    if (b.money >= WEAPONS[w].price) { b.money -= WEAPONS[w].price; b.slots = [w, 'pistol']; break; }
+  }
+  if (b.money >= GEAR.helmet.price + 300) { b.money -= GEAR.helmet.price; b.armor = 100; b.helmet = true; }
+  else if (b.money >= GEAR.kevlar.price + 300) { b.money -= GEAR.kevlar.price; b.armor = 100; }
+  b.ai.ammo = weaponOf(b).mag;
+  b.ai.reloadUntil = 0;
+  b.ai.retreat = false;
+}
+
+// a spot on the far side of the nearest obstacle, hidden from the threat
+function coverSpot(b, threat) {
+  const map = b.room.map;
+  let best = null, bd = Infinity;
+  for (const box of map.boxes) {
+    const d = Math.hypot(box.x - b.x, box.z - b.z);
+    if (d > 18 || box.h < 1.2 || d >= bd) continue;
+    const ax = box.x - threat.x, az = box.z - threat.z, al = Math.hypot(ax, az) || 1;
+    const off = Math.max(box.w, box.d) / 2 + 1.1;
+    const [cx, cz] = collide(box.x + (ax / al) * off, box.z + (az / al) * off, P_RADIUS, map);
+    bd = d; best = [cx, cz];
+  }
+  return best;
+}
+
+function botFire(b, tp, sk) {
+  const wp = weaponOf(b), ai = b.ai;
+  const [ox, oy, oz] = eyeOf(b);
+  // aim at chest, sometimes head on hard
+  const aimH = STANCES[tp.stance].zones[Math.random() < (b.room.settings.skill === 'hard' ? 0.3 : 0.1) ? 0 : 1][1];
+  let vx = tp.x - ox, vy = tp.y + aimH - oy, vz = tp.z - oz;
+  const L = Math.hypot(vx, vy, vz) || 1;
+  vx /= L; vy /= L; vz /= L;
+  const moveErr = b.stance === 'crouch' ? 0.7 : 1;
+  const dirs = [];
+  for (let i = 0; i < (wp.pellets || 1); i++) {
+    const e = (sk.err + wp.spread) * moveErr;
+    dirs.push([vx + (Math.random() - 0.5) * e * 2, vy + (Math.random() - 0.5) * e, vz + (Math.random() - 0.5) * e * 2]);
+  }
+  b.lastShot = 0; // bots pace themselves below; don't let the shared fire-rate gate drop shots
+  handleShoot(b, { dirs });
+  ai.ammo--;
+  if (ai.ammo <= 0) { ai.reloadUntil = now() + wp.reloadMs; ai.ammo = wp.mag; }
+}
+
+function updateBots(room, t, dt) {
+  const { map, players } = room;
+  const sk = BOT_SKILLS[room.settings.skill];
+  for (const b of players.values()) {
+    if (!b.isBot || !b.alive) continue;
+    const ai = b.ai;
+
+    if (t >= ai.nextThink) {
+      ai.nextThink = t + 300 + Math.random() * 300;
+      ai.errYaw = (Math.random() - 0.5) * sk.err;
+      ai.errPitch = (Math.random() - 0.5) * sk.err * 0.5;
+
+      // keep current target while visible; otherwise pick the closest visible enemy
+      let best = ai.target && ai.target.alive && hasLOS(b, ai.target) ? ai.target : null;
+      if (!best) {
+        let bd = 45;
+        for (const p of players.values()) {
+          if (!foes(b, p) || !p.alive) continue;
+          const d = Math.hypot(p.x - b.x, p.z - b.z);
+          if (d < bd && hasLOS(b, p)) { bd = d; best = p; }
+        }
+      }
+      if (best && best !== ai.target) ai.seenAt = t; // reaction time starts when a new target appears
+      ai.target = best;
+
+      // hurt → fall back behind cover until health regenerates
+      if (!ai.retreat && best && b.hp < 45 && Math.random() < sk.cover) {
+        const spot = coverSpot(b, best);
+        if (spot) { ai.retreat = true; ai.wpX = spot[0]; ai.wpZ = spot[1]; ai.wpUntil = t + 6000; }
+      }
+      if (ai.retreat && (b.hp >= 80 || t >= ai.wpUntil + 8000)) ai.retreat = false;
+
+      if (best && !ai.retreat) {
+        if (t >= ai.strafeUntil) {
+          ai.strafe = Math.random() < 0.5 ? -1 : 1;
+          ai.strafeUntil = t + 500 + Math.random() * 900;
+          // crouch to shoot at range sometimes; stand back up to move
+          const d = Math.hypot(best.x - b.x, best.z - b.z);
+          b.stance = d > 12 && Math.random() < sk.crouch ? 'crouch' : 'stand';
+        }
+      } else if (!ai.retreat && (t >= ai.wpUntil || Math.hypot(ai.wpX - b.x, ai.wpZ - b.z) < 2.5)) {
+        b.stance = 'stand';
+        ai.wpX = (Math.random() * 2 - 1) * (map.half - 4);
+        ai.wpZ = (Math.random() * 2 - 1) * (map.half - 4);
+        ai.wpUntil = t + 8000;
+      }
+      // switch to the pistol if the main gun is reloading and the enemy is close
+      b.cur = ai.reloadUntil > t && best && Math.hypot(best.x - b.x, best.z - b.z) < 10 && b.slots[1] ? 1 : 0;
+    }
+
+    let mx = 0, mz = 0;
+    let speed = MOVE_SPEED * (b.stance === 'crouch' ? 0.45 : 0.75);
+    const atCover = ai.retreat && Math.hypot(ai.wpX - b.x, ai.wpZ - b.z) < 1.2;
+
+    if (ai.retreat && !atCover) {
+      // run to cover (no shooting on the way)
+      b.stance = 'stand';
+      const dx = ai.wpX - b.x, dz = ai.wpZ - b.z, d = Math.hypot(dx, dz) || 1;
+      mx = dx / d; mz = dz / d; speed = MOVE_SPEED * 0.9;
+      b.yaw = lerpAngle(b.yaw, Math.atan2(-dx, -dz), Math.min(1, dt * 6));
+    } else if (atCover) {
+      b.stance = 'crouch'; // wait it out
+      if (ai.target) b.yaw = lerpAngle(b.yaw, Math.atan2(-(ai.target.x - b.x), -(ai.target.z - b.z)), Math.min(1, dt * 4));
+    } else if (ai.target && ai.target.alive) {
+      const tp = ai.target;
+      const dx = tp.x - b.x, dz = tp.z - b.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const desiredYaw = Math.atan2(-dx, -dz);
+      b.yaw = lerpAngle(b.yaw, desiredYaw + ai.errYaw, Math.min(1, dt * 8));
+      const desiredPitch = Math.atan2(tp.y + 1.2 - (b.y + STANCES[b.stance].eye), d);
+      b.pitch = clamp(lerpAngle(b.pitch, desiredPitch + ai.errPitch, Math.min(1, dt * 8)), -1.4, 1.4);
+
+      // strafe + keep a range that suits the gun (shotgun/SMG close, sniper far)
+      const w = b.slots[b.cur];
+      const [nearR, farR] = w === 'shotgun' ? [3, 8] : w === 'smg' ? [5, 14] : w === 'sniper' ? [18, 40] : [7, 18];
+      const fx = -Math.sin(b.yaw), fz = -Math.cos(b.yaw);
+      if (b.stance === 'stand') { mx = -fz * ai.strafe; mz = fx * ai.strafe; } // strafe-peek
+      if (d > farR) { mx += fx * 0.9; mz += fz * 0.9; }
+      else if (d < nearR) { mx -= fx * 0.8; mz -= fz * 0.8; }
+
+      // fire in bursts once reaction time has passed
+      const wp = weaponOf(b);
+      if (t >= ai.nextShot && t >= ai.reloadUntil && t - ai.seenAt >= sk.react && hasLOS(b, tp) && Math.abs(angleDiff(b.yaw, desiredYaw)) < 0.3) {
+        botFire(b, tp, sk);
+        if (wp.auto && ai.burst > 0) { ai.burst--; ai.nextShot = t + wp.fireMs; }
+        else {
+          ai.burst = wp.auto ? sk.burst[0] + Math.floor(Math.random() * (sk.burst[1] - sk.burst[0] + 1)) : 0;
+          ai.nextShot = t + Math.max(wp.fireMs, sk.gap[0] + Math.random() * (sk.gap[1] - sk.gap[0]));
+        }
+      }
+    } else {
+      // wander to waypoint
+      const dx = ai.wpX - b.x, dz = ai.wpZ - b.z;
+      const d = Math.hypot(dx, dz) || 1;
+      mx = dx / d; mz = dz / d;
+      speed = MOVE_SPEED * 0.6;
+      b.yaw = lerpAngle(b.yaw, Math.atan2(-dx, -dz), Math.min(1, dt * 5));
+      b.pitch = lerpAngle(b.pitch, 0, Math.min(1, dt * 5));
+    }
+
+    const ml = Math.hypot(mx, mz);
+    if (ml > 0.001) {
+      b.x += (mx / ml) * speed * dt;
+      b.z += (mz / ml) * speed * dt;
+      [b.x, b.z] = collide(b.x, b.z, P_RADIUS, map);
+    }
+    b.y = 0;
+  }
+}
+
+/* --------------------------------------------------------------- snapshot */
+function snapshotPlayers(room) {
+  const out = [];
+  for (const p of room.players.values()) {
+    out.push({
+      i: p.id, n: p.name, c: p.color,
+      x: r2(p.x), y: r2(p.y), z: r2(p.z),
+      w: r3(p.yaw), h: r3(p.pitch),
+      hp: p.hp, k: p.kills, d: p.deaths,
+      a: p.alive ? 1 : 0, b: p.isBot ? 1 : 0,
+      g: p.slots[p.cur], s: p.stance, l: r2(p.lean), tm: p.team,
+    });
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------- comms */
+function send(ws, obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+function broadcast(room, obj) {
+  const data = JSON.stringify(obj);
+  for (const p of room.players.values()) {
+    if (p.ws && p.ws.readyState === 1) p.ws.send(data);
+  }
+}
+
+/* ------------------------------------------------------------- http static */
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+const server = http.createServer((req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    let pathname = decodeURIComponent(url.pathname);
+    if (pathname === '/') pathname = '/index.html';
+
+    if (pathname === '/api/invite') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+      return res.end(JSON.stringify({ url: tunnelUrl || (lanIps()[0] ? `http://${lanIps()[0]}:${PORT}` : ''), online: !!tunnelUrl }));
+    }
+
+    let filePath, root;
+    if (pathname.startsWith('/vendor/three/addons/')) {
+      root = THREE_ADDONS;
+      filePath = path.join(THREE_ADDONS, pathname.slice('/vendor/three/addons/'.length));
+    } else if (pathname.startsWith('/vendor/three/')) {
+      root = THREE_BUILD;
+      filePath = path.join(THREE_BUILD, pathname.slice('/vendor/three/'.length));
+    } else {
+      root = PUBLIC_DIR;
+      filePath = path.join(PUBLIC_DIR, pathname);
+    }
+    if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+      res.writeHead(403); return res.end('Forbidden');
+    }
+    fs.readFile(filePath, (err, buf) => {
+      if (err) { res.writeHead(404); return res.end('Not found'); }
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(buf);
+    });
+  } catch (e) {
+    res.writeHead(500); res.end('Error');
+  }
+});
+
+/* --------------------------------------------------------------- websocket */
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+
+function sendWelcome(p) {
+  const room = p.room;
+  send(p.ws, {
+    t: 'welcome',
+    id: p.id,
+    color: p.color,
+    code: room.code,
+    ...mapPayload(room),
+    eye: EYE,
+    ktw: room.settings.ktw,
+    mode: room.settings.mode,
+    team: p.team,
+    weapons: WEAPONS,
+    gear: GEAR,
+    botSkill: room.settings.skill,
+    stances: STANCES,
+    players: snapshotPlayers(room),
+  });
+  sendInv(p);
+}
+
+// each human gets the lobby state (who's in, ready, teams, host settings)
+function sendLobby(room) {
+  const base = {
+    t: 'lobby', code: room.code, host: room.hostId, phase: room.phase, settings: room.settings,
+    maps: MAPS.map((m) => m.name), skills: Object.keys(BOT_SKILLS), ktws: KTW_OPTIONS, maxBots: MAX_PLAYERS - 1,
+    players: humansOf(room).map((p) => ({ i: p.id, n: p.name, ready: p.ready, side: p.side })),
+  };
+  for (const p of humansOf(room)) send(p.ws, { ...base, you: p.id });
+}
+
+const cleanText = (v, max) => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
+function systemChat(room, text) { broadcast(room, { t: 'chat', n: '', text }); }
+
+function addHuman(room, ws, rawName) {
+  let name = cleanText(rawName, 16).replace(/[^\w \-.\u00c0-\uffff]/g, '').trim();
+  if (!name) name = 'Player ' + nextId;
+  const p = makePlayer(room, name, COLORS[room.nextColor++ % COLORS.length], ws, false);
+  p.side = smallerTeam(room);
+  ws._player = p;
+  room.players.set(p.id, p);
+  if (!room.hostId) room.hostId = p.id;
+  systemChat(room, name + ' joined');
+  if (room.phase === 'playing') { // drop straight into the running match
+    p.team = room.settings.mode === 'tdm' ? p.side : null;
+    if (p.team !== null) p.color = TEAM_COLORS[p.team];
+    respawn(p);
+    sendWelcome(p);
+  } else {
+    p.alive = false; // waiting in the lobby: can't move, shoot or buy
+    sendLobby(room);
+  }
+}
+
+// host-only lobby settings; anything invalid is ignored
+function applySettings(room, m) {
+  const st = room.settings;
+  if (Number.isInteger(m.map) && m.map >= 0 && m.map < MAPS.length) st.map = m.map;
+  if (m.mode === 'ffa' || m.mode === 'tdm') st.mode = m.mode;
+  if (Object.hasOwn(BOT_SKILLS, m.skill)) st.skill = m.skill;
+  if (KTW_OPTIONS.includes(m.ktw)) st.ktw = m.ktw;
+  if (Number.isInteger(m.bots) && m.bots >= 0 && m.bots <= MAX_PLAYERS - 1) st.bots = m.bots;
+}
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws._player = null;
+
+  ws.on('message', (data) => {
+    let m;
+    try { m = JSON.parse(data); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    const pl = ws._player;
+    const room = pl && pl.room;
+    const inLobby = room && room.phase === 'lobby';
+
+    switch (m.t) {
+      case 'create': {
+        if (pl) return; // already in a room
+        addHuman(makeRoom(), ws, m.name);
+        break;
+      }
+      case 'join': {
+        if (pl) return;
+        const code = String(m.room || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+        const r = rooms.get(code);
+        if (!r) return send(ws, { t: 'error', why: 'Room ' + (code || '?') + ' not found' });
+        if (r.players.size >= MAX_PLAYERS) return send(ws, { t: 'full' });
+        addHuman(r, ws, m.name);
+        break;
+      }
+      case 'ready': {
+        if (!inLobby) return;
+        pl.ready = !!m.on;
+        if (humansOf(room).every((p) => p.ready)) startMatch(room); // everyone ready: go
+        else sendLobby(room);
+        break;
+      }
+      case 'side': {
+        if (!inLobby) return;
+        pl.side = m.side ? 1 : 0;
+        sendLobby(room);
+        break;
+      }
+      case 'settings': {
+        if (!inLobby || room.hostId !== pl.id) return;
+        applySettings(room, m);
+        sendLobby(room);
+        break;
+      }
+      case 'start': {
+        if (!inLobby || room.hostId !== pl.id) return;
+        startMatch(room);
+        break;
+      }
+      case 'chat': {
+        if (!pl) return;
+        const text = cleanText(m.text, 120);
+        const t = now();
+        if (!text || t - pl.lastChatAt < 500) return;
+        pl.lastChatAt = t;
+        broadcast(room, { t: 'chat', n: pl.name, text, tm: pl.team });
+        break;
+      }
+
+      case 'state': {
+        if (!pl || !pl.alive) return;
+        const map = room.map;
+        const t = now();
+        if (t - pl.lastStateAt < 25) return; // cap state rate at 40 Hz (kills spam exploits)
+        // soft anti-cheat: clamp per-update travel distance
+        const dt = clamp(t - (pl.lastStateAt || t - TICK_MS), 10, 300) / 1000;
+        const maxD = MOVE_SPEED * dt * 1.6 + 0.15;
+        let dx = (Number(m.x) || 0) - pl.x;
+        let dz = (Number(m.z) || 0) - pl.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > maxD && dist > 0) { const s = maxD / dist; dx *= s; dz *= s; }
+        pl.x = clamp(pl.x + dx, -map.half, map.half);
+        pl.z = clamp(pl.z + dz, -map.half, map.half);
+        pl.y = clamp(Number(m.y) || 0, 0, 3.5);
+        pl.yaw = Number(m.yaw) || 0;
+        pl.pitch = clamp(Number(m.pitch) || 0, -1.55, 1.55);
+        if (STANCES[m.stance]) pl.stance = m.stance;
+        // lean (Q/E): only standing/crouched, and never so far the head pokes into a wall
+        pl.lean = pl.stance === 'prone' ? 0 : clamp(Number(m.lean) || 0, -1, 1);
+        if (pl.lean) {
+          const [lx, lz] = leanShift(pl);
+          const [hx, hz] = collide(pl.x + lx, pl.z + lz, 0.2, map);
+          if (Math.abs(hx - pl.x - lx) + Math.abs(hz - pl.z - lz) > 0.01) pl.lean = 0;
+        }
+        pl.lastStateAt = t;
+        break;
+      }
+
+      case 'shoot':
+        handleShoot(pl, m);
+        break;
+      case 'buy':
+        handleBuy(pl, String(m.w));
+        break;
+      case 'switch':
+        handleSwitch(pl, m.slot);
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    const pl = ws._player;
+    if (!pl) return;
+    const room = pl.room;
+    ws._player = null;
+    room.players.delete(pl.id);
+    const humans = humansOf(room);
+    if (!humans.length) { // last human left: the room goes away
+      clearTimeout(room.endTimer);
+      rooms.delete(room.code);
+      return;
+    }
+    if (room.hostId === pl.id) room.hostId = humans[0].id;
+    broadcast(room, { t: 'leave', id: pl.id });
+    systemChat(room, pl.name + ' left');
+    if (room.phase === 'lobby') {
+      if (humans.every((p) => p.ready)) startMatch(room);
+      else sendLobby(room);
+    }
+  });
+  ws.on('error', () => {});
+});
+
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 30000);
+wss.on('close', () => clearInterval(heartbeat));
+
+// startup self-check: every spawn point must be clear of obstacles on its map
+for (const m of MAPS) {
+  for (const [sx, sz] of m.spawns) {
+    const [cx, cz] = collide(sx, sz, P_RADIUS, m);
+    if (cx !== sx || cz !== sz) throw new Error(`Map "${m.name}": spawn ${sx},${sz} is inside an obstacle`);
+  }
+}
+
+/* --------------------------------------------------------------- game loop */
+setInterval(() => {
+  const t = now();
+  const dt = TICK_MS / 1000;
+  for (const room of rooms.values()) if (room.phase === 'playing') tickRoom(room, t, dt);
+}, TICK_MS);
+
+function tickRoom(room, t, dt) {
+  for (const p of room.players.values()) {
+    if (!p.alive && t >= p.respawnAt) respawn(p);
+    // health regen: 10s without damage, then +REGEN_HP every 2s (clients read hp from snapshots)
+    if (p.alive && p.hp < START_HP && t - p.lastHurtAt >= REGEN_DELAY_MS && t >= p.nextRegenAt) {
+      p.hp = Math.min(START_HP, p.hp + REGEN_HP);
+      p.nextRegenAt = t + REGEN_EVERY_MS;
+    }
+  }
+  updateBots(room, t, dt);
+  broadcast(room, { t: 'snap', ps: snapshotPlayers(room) });
+}
+
+function lanIps() {
+  const out = [];
+  for (const list of Object.values(require('os').networkInterfaces())) {
+    for (const n of list || []) if (n.family === 'IPv4' && !n.internal) out.push(n.address);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------ invite link */
+// `npm run online` starts a free Cloudflare quick tunnel (needs cloudflared installed) so friends
+// outside your Wi-Fi can join; the public https URL is shown in the menu's invite button.
+let tunnelUrl = '';
+let cf = null;
+function startTunnel() {
+  if (cf) return cf; // already online
+  const { spawn } = require('child_process');
+  cf = spawn('cloudflared', ['tunnel', '--no-autoupdate', '--url', 'http://localhost:' + PORT], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const scan = (buf) => {
+    const m = String(buf).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+    if (m && !tunnelUrl) {
+      tunnelUrl = m[0];
+      console.log('  Online:  ' + tunnelUrl + '   <- invite link for friends anywhere\n');
+    }
+  };
+  cf.stdout.on('data', scan);
+  cf.stderr.on('data', scan);
+  cf.on('error', () => {
+    cf = null; tunnelUrl = '';
+    console.log('  Online:  cloudflared not found. Install it once with:');
+    console.log('           winget install --id Cloudflare.cloudflared');
+    console.log('           then run `npm run online` again.\n');
+  });
+  cf.on('exit', () => { tunnelUrl = ''; cf = null; });
+  const stop = () => { try { cf.kill(); } catch {} process.exit(0); };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  return cf;
+}
+const stopTunnel = () => { try { if (cf) cf.kill(); } catch {} };
+
+server.listen(PORT, () => {
+  console.log('');
+  console.log('  ARENA FPS server running');
+  console.log('  Local:   http://localhost:' + PORT);
+  for (const ip of lanIps()) console.log('  Network: http://' + ip + ':' + PORT + '   <- share this with friends on your Wi-Fi');
+  console.log('');
+  if (process.argv.includes('--online')) startTunnel();
+});
+
+// the desktop app (desktop/main.js) runs this server in-process
+module.exports = { server, startTunnel, stopTunnel, onlineUrl: () => tunnelUrl };

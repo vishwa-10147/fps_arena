@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ARENA FPS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+<script type="importmap">
+{ "imports": { "three": "/vendor/three/three.module.js", "three/addons/": "/vendor/three/addons/" } }
+</script>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud" class="hidden">
+  <div id="crosshair"><i></i><i></i><i></i><i></i><b></b></div>
+  <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+
+  <div id="healthWrap">
+    <div id="healthLabel">HP</div>
+    <div id="healthTrack"><div id="healthBar"></div></div>
+    <div id="healthNum">100</div>
+  </div>
+  <div id="armorWrap" class="hidden">
+    <div id="armorLabel">AR</div>
+    <div id="armorTrack"><div id="armorBar"></div></div>
+    <div id="armorNum">0</div>
+  </div>
+  <div id="hurtDir"></div>
+
+  <div id="ammoWrap">
+    <div id="slots"></div>
+    <div id="ammoNum">12</div>
+    <div id="ammoMax">/ 12</div>
+    <div id="reloadTip">R — RELOAD</div>
+  </div>
+  <div id="moneyWrap"><span id="money">$0</span> <span class="dim">· B buy</span></div>
+  <div id="inviteHud" class="dim">Invite: <span id="inviteUrl"></span></div>
+  <div id="scope" class="hidden"><div class="lens"></div><i class="h"></i><i class="v"></i></div>
+
+  <div id="killfeed"></div>
+  <div id="vignette"></div>
+  <div id="dmgFlash"></div>
+
+  <div id="scoreboard" class="hidden">
+    <h3>SCOREBOARD</h3>
+    <p id="scoreGoal"></p>
+    <table>
+      <thead><tr><th class="l">PLAYER</th><th>KILLS</th><th>DEATHS</th><th>K/D</th></tr></thead>
+      <tbody id="scoreTable"></tbody>
+    </table>
+  </div>
+
+  <div id="banner"></div>
+  <div id="chat">
+    <div id="chatLog" class="chatLog"></div>
+    <input id="chatInput" class="field chatInput hidden" maxlength="120" placeholder="Say something (Enter to send, Esc to cancel)" autocomplete="off" aria-label="Chat">
+  </div>
+</div>
+
+<div id="menu" class="overlay">
+  <div class="panel">
+    <h1>ARENA <span>FPS</span></h1>
+    <p class="sub">Create a room, send friends the code &middot; free-for-all or team deathmatch &middot; bots optional</p>
+    <input id="nameInput" class="field" maxlength="16" placeholder="Your name" autocomplete="off" spellcheck="false">
+    <button id="createBtn">&#9654; CREATE ROOM</button>
+    <div class="joinRow">
+      <input id="codeInput" class="field" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" aria-label="Room code">
+      <button id="joinBtn" class="menuBtn">JOIN ROOM</button>
+    </div>
+    <div id="linkRow" class="joinRow hidden">
+      <input id="linkInput" class="field" placeholder="Paste a friend's invite link" autocomplete="off" spellcheck="false" aria-label="Invite link">
+      <button id="linkBtn" class="menuBtn">JOIN</button>
+    </div>
+    <label class="sens">Mouse sensitivity <input type="range" class="sensSlider" min="0.2" max="3" step="0.05"> <output class="sensVal"></output></label>
+    <div class="controls">
+      <b>WASD</b> move &nbsp;&middot;&nbsp; <b>Shift</b> sprint &nbsp;&middot;&nbsp; <b>Space</b> jump<br>
+      <b>C</b> crouch (<b>Shift</b>+<b>C</b> slide) &nbsp;&middot;&nbsp; <b>Z</b> prone &nbsp;&middot;&nbsp; <b>Q</b> <b>E</b> lean<br>
+      <b>Click</b> shoot &nbsp;&middot;&nbsp; <b>Right-click</b> aim / scope &nbsp;&middot;&nbsp; <b>R</b> reload<br>
+      <b>B</b> buy &nbsp;&middot;&nbsp; <b>1</b> <b>2</b> / wheel switch gun<br>
+      <b>Tab</b> scores &nbsp;&middot;&nbsp; <b>Enter</b> chat &nbsp;&middot;&nbsp; <b>M</b> mute &nbsp;&middot;&nbsp; <b>[</b> <b>]</b> sensitivity &nbsp;&middot;&nbsp; <b>Arrows</b> look
+    </div>
+    <div id="menuStatus"></div>
+  </div>
+</div>
+
+<div id="lobby" class="overlay hidden">
+  <div class="panel wide">
+    <h2>ROOM <span id="roomCode"></span></h2>
+    <button class="menuBtn inviteCopy">&#128279; Copy invite link</button>
+    <div class="inviteText dim"></div>
+    <div class="lobbyCols">
+      <div>
+        <h3>PLAYERS</h3>
+        <ul id="lobbyPlayers"></ul>
+        <button id="sideBtn" class="menuBtn">&#8644; Switch team</button>
+      </div>
+      <div id="lobbySettings">
+        <h3>MATCH <span id="hostNote" class="dim"></span></h3>
+        <label>Map <select id="setMap"></select></label>
+        <label>Mode <select id="setMode"><option value="ffa">Free-for-all</option><option value="tdm">Team deathmatch</option></select></label>
+        <label>Kills to win <select id="setKtw"></select></label>
+        <label>Bots <select id="setBots"></select></label>
+        <label>Bot skill <select id="setSkill"></select></label>
+      </div>
+    </div>
+    <div id="lobbyChatLog" class="chatLog"></div>
+    <input id="lobbyChatInput" class="field chatInput" maxlength="120" placeholder="Chat with the room (Enter to send)" autocomplete="off" aria-label="Lobby chat">
+    <button id="readyBtn" class="menuBtn primary">READY</button>
+    <button id="startBtn" class="menuBtn">&#9654; Start now</button>
+    <button id="leaveBtn" class="menuBtn danger">&#10006; Leave room</button>
+    <p class="dim small">The match starts when everyone is ready, or when the host presses Start.</p>
+  </div>
+</div>
+
+<div id="buy" class="overlay hidden">
+  <div class="panel wide">
+    <h2>BUY</h2>
+    <p class="dim">Money: <b id="buyMoney">$0</b> &nbsp;·&nbsp; you carry two guns; buying when full replaces the gun in your hand</p>
+    <div id="buyList"></div>
+    <button id="buyClose">Close (B)</button>
+  </div>
+</div>
+
+<div id="death" class="overlay hidden">
+  <div class="panel small">
+    <h2>ELIMINATED</h2>
+    <p id="killerLine"></p>
+    <p class="dim">Respawning in <span id="respawnTimer">3</span>&hellip;</p>
+  </div>
+</div>
+
+<div id="resume" class="overlay hidden">
+  <div class="panel small">
+    <h2>PAUSED</h2>
+    <button id="resumeBtn" class="menuBtn primary">&#9654; Resume</button>
+    <button class="menuBtn inviteCopy">&#128279; Invite friends (copy link)</button>
+    <div class="inviteText dim"></div>
+    <button id="exitBtn" class="menuBtn danger">&#10006; Exit to main menu</button>
+    <label class="sens">Mouse sensitivity <input type="range" class="sensSlider" min="0.2" max="3" step="0.05"> <output class="sensVal"></output></label>
+  </div>
+</div>
+
+<script type="module" src="/client.js"></script>
+</body>
+</html>

@@ -1,0 +1,365 @@
+/* ============================================================================
+ * ARENA FPS — end-to-end server test
+ * Simulates two human clients over real WebSockets:
+ *   1. both join (bots should spawn to fill the arena)
+ *   2. Alice runs up to Bob
+ *   3. Alice shoots Bob until he dies
+ *   4. verify kill feed, score, and Bob's respawn
+ * Also checks the HTTP layer serves index.html and the three.js module.
+ * Run with the server NOT already running (it boots its own on port 3123).
+ * ==========================================================================*/
+'use strict';
+
+const { spawn } = require('child_process');
+const http = require('http');
+
+const PORT = 3123;
+const URL = `http://localhost:${PORT}`;
+let passed = 0, failed = 0;
+
+function ok(cond, label) {
+  if (cond) { passed++; console.log('  ✓ ' + label); }
+  else { failed++; console.log('  ✗ FAIL: ' + label); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function httpGet(path) {
+  return new Promise((resolve, reject) => {
+    http.get(URL + path, (res) => {
+      let body = '';
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve({ status: res.status || res.statusCode, body, headers: res.headers }));
+    }).on('error', reject);
+  });
+}
+
+class Client {
+  // first = the opening message: { t: 'create' } or { t: 'join', room }
+  constructor(name, first = { t: 'create' }) {
+    this.name = name;
+    this.events = [];
+    this.ws = new WebSocket(`ws://localhost:${PORT}/ws`);
+    this.ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      this.events.push(m);
+      if (m.t === 'welcome') this.welcome = m;
+      if (m.t === 'snap') this.lastSnap = m;
+      if (m.t === 'lobby') this.lobby = m;
+    };
+    this.ws.onopen = () => this.ws.send(JSON.stringify({ ...first, name }));
+  }
+  send(o) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(o)); }
+  waitFor(pred, timeoutMs, label) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const iv = setInterval(() => {
+        const found = this.events.find(pred);
+        if (found) { clearInterval(iv); resolve(found); }
+        else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); console.log(`  ✗ TIMEOUT waiting for: ${label}`); failed++; resolve(null); }
+      }, 25);
+    });
+  }
+  close() { try { this.ws.close(); } catch {} }
+}
+
+/* mirror of server LOS math, used to aim reliably in the test */
+const BOXES_NOTE = 'boxes arrive from welcome payload';
+function rayBoxes2D(boxes, ox, oz, dx, dz, maxD, H = 30) {
+  let best = maxD;
+  if (dx > 1e-9) best = Math.min(best, (H - ox) / dx);
+  else if (dx < -1e-9) best = Math.min(best, (-H - ox) / dx);
+  if (dz > 1e-9) best = Math.min(best, (H - oz) / dz);
+  else if (dz < -1e-9) best = Math.min(best, (-H - oz) / dz);
+  for (const b of boxes) {
+    const minX = b.x - b.w / 2, maxX = b.x + b.w / 2, minZ = b.z - b.d / 2, maxZ = b.z + b.d / 2;
+    let tmin = 0, tmax = Infinity;
+    if (Math.abs(dx) < 1e-9) { if (ox < minX || ox > maxX) continue; }
+    else { let t1 = (minX - ox) / dx, t2 = (maxX - ox) / dx; if (t1 > t2) [t1, t2] = [t2, t1]; tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2); }
+    if (Math.abs(dz) < 1e-9) { if (oz < minZ || oz > maxZ) continue; }
+    else { let t1 = (minZ - oz) / dz, t2 = (maxZ - oz) / dz; if (t1 > t2) [t1, t2] = [t2, t1]; tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2); }
+    if (tmax < tmin || tmax < 0) continue;
+    const t = tmin >= 0 ? tmin : null;
+    if (t !== null && t < best) best = t;
+  }
+  return best;
+}
+
+// a walks up to b and fires at b's chest whenever the line is clear; returns how many clear shots were fired
+async function duel(a, b, stop = () => false) {
+  const me = () => a.lastSnap && a.lastSnap.ps.find((p) => p.i === a.welcome.id);
+  const them = () => a.lastSnap && a.lastSnap.ps.find((p) => p.i === b.welcome.id);
+  let shots = 0;
+  const t0 = Date.now();
+  while (Date.now() - t0 < 15000 && shots < 8 && !stop()) {
+    const p = me(), q = them();
+    if (!p || !q || !q.a) { await sleep(50); continue; }
+    const dx = q.x - p.x, dz = q.z - p.z, L = Math.hypot(dx, dz) || 1;
+    const clear = rayBoxes2D(a.welcome.boxes, p.x, p.z, dx / L, dz / L, L, a.welcome.arena.half) >= L - 0.1;
+    if (L > 3 || !clear) { // close in (sidestep when blocked)
+      const step = Math.min(0.9, L);
+      const sx = clear ? 0 : -dz / L * 0.9, sz = clear ? 0 : dx / L * 0.9;
+      a.send({ t: 'state', x: p.x + (dx / L) * step + sx, y: 0, z: p.z + (dz / L) * step + sz, yaw: Math.atan2(-dx, -dz), pitch: 0 });
+      await sleep(45); continue;
+    }
+    const dy = 1.2 - 1.6, L3 = Math.hypot(dx, dy, dz);
+    a.send({ t: 'shoot', dir: [dx / L3, dy / L3, dz / L3] });
+    shots++;
+    await sleep(260);
+  }
+  return shots;
+}
+
+async function main() {
+  console.log('\nARENA FPS e2e test\n------------------');
+
+  // --- HTTP layer ---
+  const idx = await httpGet('/');
+  ok(idx.status === 200 && idx.body.includes('ARENA'), 'GET / serves index.html');
+  const three = await httpGet('/vendor/three/three.module.js');
+  ok(three.status === 200 && three.body.length > 100000, `GET /vendor/three/three.module.js (${three.body.length} bytes)`);
+  const css = await httpGet('/style.css');
+  ok(css.status === 200, 'GET /style.css');
+
+  // --- join two players ---
+  const alice = new Client('Alice');
+  const lob = await alice.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Alice)');
+  ok(lob && /^[A-Z]{4}$/.test(lob.code) && lob.host === lob.you, `Alice created room ${lob?.code} and is host`);
+  ok(!alice.events.some((m) => m.t === 'inv' || m.t === 'welcome'), 'no game messages while waiting in the lobby');
+  alice.send({ t: 'settings', ktw: 15, bots: 1 }); // the test server's default kills-to-win is 1 (for the match-end check)
+  await alice.waitFor((m) => m.t === 'lobby' && m.settings.ktw === 15, 2000, 'settings applied');
+  alice.send({ t: 'start' });
+  await alice.waitFor((m) => m.t === 'welcome', 5000, 'welcome(Alice)');
+  ok(!!alice.welcome, 'Alice received welcome');
+  ok(Array.isArray(alice.welcome.boxes) && alice.welcome.boxes.length > 5, 'welcome includes map boxes (' + BOXES_NOTE + ')');
+  ok(alice.welcome.weapons && alice.welcome.weapons.sniper && alice.welcome.mapName, 'welcome includes weapon table and map name (' + alice.welcome.mapName + ')');
+  const inv0 = await alice.waitFor((m) => m.t === 'inv', 2000, 'inv(Alice)');
+  ok(inv0 && inv0.money === 800 && inv0.slots[0] === 'pistol' && inv0.slots[1] === null, 'Alice starts with a pistol and $800');
+
+  // --- buying ---
+  const lastInv = () => [...alice.events].reverse().find((m) => m.t === 'inv');
+  alice.send({ t: 'buy', w: 'sniper' });
+  const fail = await alice.waitFor((m) => m.t === 'buyfail', 2000, 'buyfail(sniper)');
+  ok(fail && /money/i.test(fail.why), 'buying a $1500 sniper with $800 is refused');
+  alice.send({ t: 'buy', w: 'smg' });
+  await alice.waitFor((m) => m.t === 'inv' && m.slots.includes('smg'), 2000, 'inv with smg');
+  ok(lastInv().money === 200 && lastInv().slots[1] === 'smg' && lastInv().cur === 1, 'bought SMG: $200 left, SMG in slot 2 and in hand');
+  alice.send({ t: 'switch', slot: 0 });
+  await alice.waitFor((m) => m.t === 'inv' && m.cur === 0, 2000, 'switch to pistol');
+  ok(lastInv().cur === 0, 'switching to slot 1 (pistol) works');
+  alice.send({ t: 'switch', slot: 1 });
+  await alice.waitFor((m) => m.t === 'inv' && m.cur === 1 && m.slots[1] === 'smg' && m !== inv0, 2000, 'switch back to smg');
+
+  const bob = new Client('Bob', { t: 'join', room: lob.code });
+  await bob.waitFor((m) => m.t === 'welcome', 5000, 'welcome(Bob)');
+  ok(!!bob.welcome && bob.welcome.code === lob.code, 'Bob joined the running match by room code');
+
+  // wait for a snapshot that actually contains Bob (avoid reading a stale one)
+  const snapWithBob = await alice.waitFor(
+    (m) => m.t === 'snap' && m.ps.some((p) => p.i === bob.welcome.id),
+    3000, 'snapshot containing Bob'
+  );
+  ok(!!snapWithBob, 'Alice sees Bob in snapshots');
+
+  const botCount = (snapWithBob || alice.lastSnap).ps.filter((p) => p.b).length;
+  ok(botCount >= 1, `bots spawned to fill arena (${botCount} bots)`);
+
+  const bobState = () => alice.lastSnap.ps.find((p) => p.i === bob.welcome.id);
+  const aliceState = () => alice.lastSnap.ps.find((p) => p.i === alice.welcome.id);
+
+  // --- Alice runs toward Bob until within 3m ---
+  const t0 = Date.now();
+  while (Date.now() - t0 < 15000) {
+    const a = aliceState(), b = bobState();
+    if (!a || !b) { await sleep(50); continue; }
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 3) break;
+    const step = Math.min(0.9, d);
+    alice.send({ t: 'state', x: a.x + (dx / d) * step, y: 0, z: a.z + (dz / d) * step, yaw: Math.atan2(-dx, -dz), pitch: 0 });
+    await sleep(40);
+  }
+  const bs0 = bobState(), as0 = aliceState();
+  ok(bs0 && as0 && Math.hypot(bs0.x - as0.x, bs0.z - as0.z) < 4,
+    `Alice approached Bob (final distance ${bs0 && as0 ? Math.hypot(bs0.x - as0.x, bs0.z - as0.z).toFixed(1) : '?'}m)`);
+
+  // --- Alice shoots Bob until kill (with LOS-safe repositioning) ---
+  let killed = null;
+  for (let round = 0; round < 3 && !killed; round++) {
+    // nudge sideways to shake cover, then fire
+    for (let i = 0; i < 10 && !killed; i++) {
+      const a = aliceState(), b = bobState();
+      if (!a || !b) break;
+      const ox = a.x, oz = a.z;
+      const tx = b.x, tz = b.z;
+      let vx = tx - ox, vz = tz - oz;
+      const L = Math.hypot(vx, vz) || 1;
+      vx /= L; vz /= L;
+      const los = rayBoxes2D(alice.welcome.boxes, ox, oz, vx, vz, L, alice.welcome.arena.half) >= L - 0.1;
+      if (!los) {
+        // strafe 1m perpendicular
+        alice.send({ t: 'state', x: ox + -vz * 1.2, y: 0, z: oz + vx * 1.2, yaw: Math.atan2(-vx, -vz), pitch: 0 });
+        await sleep(45);
+        continue;
+      }
+      // aim at chest, slight vertical component
+      const dy = 1.2 - 1.6;
+      const L3 = Math.sqrt(vx * vx + dy * dy + vz * vz);
+      alice.send({ t: 'shoot', dir: [vx / L3, dy / L3, vz / L3] });
+      killed = alice.events.find((m) => m.t === 'killed' && m.victim === bob.welcome.id);
+      await sleep(140);
+    }
+  }
+  ok(!!killed, 'Bob was killed by Alice (kill event received)');
+  ok(killed && killed.killer === 'Alice', 'kill feed names Alice as killer');
+
+  const bobDeathSnap = alice.lastSnap.ps.find((p) => p.i === bob.welcome.id);
+  const aliceAfterKill = alice.lastSnap.ps.find((p) => p.i === alice.welcome.id);
+  ok(bobDeathSnap && bobDeathSnap.d >= 1, `Bob deaths incremented (${bobDeathSnap?.d})`);
+  ok(aliceAfterKill && aliceAfterKill.k >= 1, `Alice kills incremented (${aliceAfterKill?.k})`);
+  const paid = await alice.waitFor((m) => m.t === 'inv' && m.money >= 500, 2000, 'kill reward');
+  ok(!!paid, `kill reward paid (money now $${paid?.money})`);
+
+  // --- gear: kevlar sets armor, ammo refill bumps the refill counter ---
+  const m0 = lastInv().money;
+  alice.send({ t: 'buy', w: 'kevlar' });
+  const kev = await alice.waitFor((m) => m.t === 'inv' && m.armor === 100, 2000, 'kevlar');
+  ok(kev && kev.money === m0 - 400 && !kev.helmet, `bought kevlar: armor 100, $400 spent ($${kev?.money} left)`);
+  if (kev && kev.money >= 100) {
+    alice.send({ t: 'buy', w: 'ammo' });
+    const am = await alice.waitFor((m) => m.t === 'inv' && m.refills === 1, 2000, 'ammo refill');
+    ok(am && am.money === kev.money - 100, 'bought an ammo refill for $100');
+  }
+
+  const hitc = alice.events.find((m) => m.t === 'hitc');
+  ok(!!hitc, 'Alice received hit confirmation');
+  const hurt = bob.events.find((m) => m.t === 'hurt');
+  ok(!!hurt, 'Bob received damage event');
+
+  // --- Bob respawns ---
+  const respawned = await bob.waitFor((m) => m.t === 'respawn' && m.id === bob.welcome.id, 6000, 'respawn(Bob)');
+  ok(!!respawned, 'Bob respawned within 6s');
+  const aliveSnap = await bob.waitFor(
+    (m) => m.t === 'snap' && m.ps.some((p) => p.i === bob.welcome.id && p.a === 1),
+    3000, 'Bob alive in snapshot'
+  );
+  ok(!!aliveSnap, 'Bob alive again in snapshot');
+
+  // --- health regen: hit Bob once, then +10 hp after 10 s without damage ---
+  let hitHp = null;
+  for (let i = 0; i < 40 && hitHp === null; i++) {
+    const a = aliceState(), b = bobState();
+    if (!a || !b || !b.a) { await sleep(100); continue; }
+    const dx = b.x - a.x, dz = b.z - a.z, L = Math.hypot(dx, dz) || 1;
+    if (rayBoxes2D(alice.welcome.boxes, a.x, a.z, dx / L, dz / L, L, alice.welcome.arena.half) < L - 0.1) {
+      alice.send({ t: 'state', x: b.x - (dx / L) * 2, y: 0, z: b.z - (dz / L) * 2, yaw: 0, pitch: 0 }); // step closer
+      await sleep(120); continue;
+    }
+    const dy = 1.2 - 1.6, L3 = Math.hypot(dx, dy, dz);
+    const before = bob.events.length;
+    alice.send({ t: 'shoot', dir: [dx / L3, dy / L3, dz / L3] });
+    await sleep(200);
+    const h = bob.events.slice(before).find((m) => m.t === 'hurt');
+    if (h && h.hp > 0) hitHp = h.hp;
+  }
+  if (hitHp === null) { console.log('  - skipped regen check (could not land a single hit)'); }
+  else {
+    // healed = hp went up without a respawn in between (a respawn would also reset hp to 100)
+    const mark = bob.events.length;
+    const before = new Set(bob.events.slice(0, mark)); // only look at messages that arrive after the hit
+    const healed = await bob.waitFor((m) => !before.has(m) && m.t === 'snap' && m.ps.some((p) => p.i === bob.welcome.id && p.a && p.hp > hitHp), 16000, 'regen');
+    const respawned = bob.events.slice(mark).some((m) => m.t === 'respawn' && m.id === bob.welcome.id);
+    ok(!!healed && !respawned, `Bob regenerated health after 10s (from ${hitHp})`);
+  }
+
+  // --- state validation: teleport attempt gets clamped ---
+  const before = aliceState();
+  alice.send({ t: 'state', x: before.x + 50, y: 0, z: before.z + 50, yaw: 0, pitch: 0 });
+  await sleep(150);
+  const after = aliceState();
+  const moved = Math.hypot(after.x - before.x, after.z - before.z);
+  ok(moved < 4.5, `speed validation clamped teleport attempt (moved ${moved.toFixed(2)}m)`);
+
+  // --- chat ---
+  alice.send({ t: 'chat', text: 'gg <b>bob</b>' });
+  const chat = await bob.waitFor((m) => m.t === 'chat' && m.n === 'Alice', 2000, 'chat relayed');
+  ok(chat && chat.text === 'gg <b>bob</b>', 'chat message relayed to the room');
+
+  alice.close();
+  bob.close();
+  await sleep(200);
+
+  // --- bad room code ---
+  const lost = new Client('Lost', { t: 'join', room: 'ZZZZ' });
+  const err = await lost.waitFor((m) => m.t === 'error', 2000, 'bad code error');
+  ok(err && /not found/i.test(err.why), 'joining a room that does not exist is refused');
+  lost.close();
+
+  // --- ready-up, team deathmatch with no friendly fire, match end back to the lobby ---
+  const carol = new Client('Carol');
+  const cl = await carol.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Carol)');
+  carol.send({ t: 'settings', mode: 'tdm', bots: 0 });
+  await carol.waitFor((m) => m.t === 'lobby' && m.settings.mode === 'tdm', 2000, 'tdm set');
+  const dave = new Client('Dave', { t: 'join', room: cl.code });
+  await dave.waitFor((m) => m.t === 'lobby' && m.players.length === 2, 3000, 'lobby(Dave)');
+  ok(!dave.welcome, 'joining a room in its lobby waits there');
+  carol.send({ t: 'side', side: 0 }); dave.send({ t: 'side', side: 0 }); // same team
+  await carol.waitFor((m) => m.t === 'lobby' && m.players.every((p) => p.side === 0), 2000, 'both on red');
+  carol.send({ t: 'ready', on: true });
+  await sleep(200);
+  ok(!carol.welcome, 'match waits until everyone is ready');
+  dave.send({ t: 'ready', on: true });
+  await carol.waitFor((m) => m.t === 'welcome', 3000, 'welcome after ready-up');
+  await dave.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Dave)');
+  ok(carol.welcome && carol.welcome.mode === 'tdm' && carol.welcome.team === 0, 'all ready: TDM match started, Carol on red');
+
+  const shotsLanded = await duel(carol, dave);
+  ok(shotsLanded > 0 && !dave.events.some((m) => m.t === 'hurt'), `teammate is not damaged (${shotsLanded} clear shots)`);
+
+  // move Dave to blue in the next match? Instead: new room, opposite teams, kills-to-win 1 (test default)
+  carol.close(); dave.close();
+  await sleep(200);
+  const eve = new Client('Eve');
+  const el = await eve.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Eve)');
+  eve.send({ t: 'settings', mode: 'tdm', bots: 0 });
+  const frank = new Client('Frank', { t: 'join', room: el.code });
+  await frank.waitFor((m) => m.t === 'lobby' && m.players.length === 2, 3000, 'lobby(Frank)');
+  eve.send({ t: 'side', side: 0 }); frank.send({ t: 'side', side: 1 });
+  await eve.waitFor((m) => m.t === 'lobby' && m.settings.mode === 'tdm' && m.players.some((p) => p.side === 1), 2000, 'opposite teams');
+  eve.send({ t: 'start' }); // host can start without everyone ready
+  await eve.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Eve)');
+  await frank.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Frank)');
+  ok(!!frank.welcome && frank.welcome.team === 1, 'host started the match, Frank on blue');
+  await duel(eve, frank, () => eve.events.some((m) => m.t === 'winner'));
+  const win = eve.events.find((m) => m.t === 'winner');
+  ok(win && win.name === 'RED TEAM', `red team won (${win?.name})`);
+  const back = await frank.waitFor((m) => m.t === 'lobby' && m.phase === 'lobby' && m.settings.map === 1, 7000, 'back to lobby');
+  ok(back && back.players.every((p) => !p.ready), 'after the match everyone is back in the lobby, next map selected');
+  eve.close(); frank.close();
+  await sleep(200);
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+}
+
+/* ---------------------------------------------------------------- boot server */
+const server = spawn(process.execPath, ['server.js'], {
+  env: { ...process.env, PORT: String(PORT), KILLS_TO_WIN: '1' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+server.stdout.on('data', () => {});
+server.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
+
+const t0 = Date.now();
+(async () => {
+  while (Date.now() - t0 < 8000) {
+    try { await httpGet('/'); break; } catch { await sleep(150); }
+  }
+  try {
+    await main();
+  } catch (e) {
+    console.error('TEST CRASH:', e);
+    process.exit(1);
+  } finally {
+    server.kill();
+  }
+})();

@@ -1,0 +1,47 @@
+{
+  "name": "arena-fps",
+  "version": "1.0.0",
+  "description": "Multiplayer browser FPS — three.js client + Node.js WebSocket server",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/e2e.js",
+    "online": "node server.js --online",
+    "app": "electron .",
+    "dist:win": "electron-builder --win portable --x64",
+    "dist:mac": "electron-builder --mac dmg --universal"
+  },
+  "dependencies": {
+    "three": "^0.170.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "main": "desktop/main.js",
+  "build": {
+    "appId": "com.arenafps.game",
+    "productName": "Arena FPS",
+    "files": [
+      "server.js",
+      "public/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "artifactName": "ArenaFPS-${version}-windows.exe"
+    },
+    "mac": {
+      "category": "public.app-category.games",
+      "artifactName": "ArenaFPS-${version}-mac.${ext}"
+    }
+  }
+}
