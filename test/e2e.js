@@ -529,6 +529,53 @@ async function main() {
   await sleep(200);
   const b0 = maxInv().boost;
   ok(b0 === mw.heals[boostItem?.k]?.boost && maxInv().heals[boostItem?.k] === 0, `using it fills the boost bar (${b0})`);
+
+  // --- cars ---
+  const lastSeat = () => [...max.events].reverse().find((m) => m.t === 'seat');
+  const snapCar = (id) => max.lastSnap.cars.find((c) => c.i === id);
+  ok(mw.cars && mw.cars.length >= 10 && mw.car, `cars are parked around the map (${mw.cars?.length})`);
+  const c0 = maxMe();
+  const byDist = [...mw.cars].sort((a, b) => Math.hypot(a.x - c0.x, a.z - c0.z) - Math.hypot(b.x - c0.x, b.z - c0.z));
+  max.send({ t: 'car', id: byDist[byDist.length - 1].i }); await sleep(300);
+  ok(!lastSeat(), 'a car far away can\'t be entered');
+  const lane2 = (from, to) => {
+    const L = Math.hypot(to.x - from.x, to.z - from.z), dx = (to.x - from.x) / L, dz = (to.z - from.z) / L;
+    return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, from.x - dz * o, from.z + dx * o, dx, dz, Math.max(0, L - 2), mw.arena.half) >= L - 2);
+  };
+  const tcar = byDist.find((c) => lane2(c0, c));
+  for (let i = 0; i < 600 && tcar; i++) {
+    const p = maxMe(), L = Math.hypot(tcar.x - p.x, tcar.z - p.z);
+    if (L < 3) break;
+    max.send({ t: 'state', x: p.x + (tcar.x - p.x) / L * 0.6, y: 0, z: p.z + (tcar.z - p.z) / L * 0.6, yaw: 0, pitch: 0 });
+    await sleep(60);
+  }
+  max.send({ t: 'car', id: tcar?.i });
+  const seated = await max.waitFor((m) => m.t === 'seat' && m.car === tcar?.i, 2000, 'got in the car');
+  ok(seated && seated.seat === 0, 'walked up to a car and got in the driver\'s seat');
+  // drive ~20 m/s down the clearest direction: far faster than running, and the server lets it through
+  const carStart = snapCar(tcar.i);
+  const ang = [...Array(16).keys()].map((k) => k / 16 * Math.PI * 2)
+    .map((a) => [a, rayBoxes2D(mw.boxes, carStart.x, carStart.z, Math.sin(a), Math.cos(a), 40, mw.arena.half)]).sort((a, b) => b[1] - a[1])[0][0];
+  let dxp = carStart.x, dzp = carStart.z;
+  for (let i = 0; i < 12; i++) {
+    dxp += Math.sin(ang) * 1.1; dzp += Math.cos(ang) * 1.1;
+    max.send({ t: 'state', x: dxp, y: 0.35, z: dzp, yaw: 0, pitch: 0, cy: 0 });
+    await sleep(55);
+  }
+  await sleep(150);
+  const driven = Math.hypot(snapCar(tcar.i).x - carStart.x, snapCar(tcar.i).z - carStart.z);
+  ok(driven > 9, `driving is much faster than running (${driven.toFixed(1)} m in 0.7 s)`);
+  ok(Math.hypot(maxMe().x - snapCar(tcar.i).x, maxMe().z - snapCar(tcar.i).z) < 0.1, 'the driver moves with the car');
+  const carBefore = snapCar(tcar.i);
+  await sleep(300);
+  max.send({ t: 'state', x: carBefore.x + 80, y: 0.35, z: carBefore.z, yaw: 0, pitch: 0, cy: 0 }); await sleep(200);
+  const jump = Math.hypot(snapCar(tcar.i).x - carBefore.x, snapCar(tcar.i).z - carBefore.z);
+  ok(jump < 10.5, `a car can't be teleported either (moved ${jump.toFixed(1)} m of 80)`);
+  max.send({ t: 'car' });
+  const out = await max.waitFor((m) => m.t === 'seat' && m.car === null, 2000, 'got out');
+  const parked = snapCar(tcar.i);
+  ok(out && Math.hypot(out.x - parked.x, out.z - parked.z) > 1.5 && !mw.boxes.some((b) => Math.abs(out.x - b.x) < b.w / 2 && Math.abs(out.z - b.z) < b.d / 2),
+    'getting out puts you beside the car, not inside a wall');
   max.close(); sp.kill();
 
   // --- battle royale (server side): own map, zone in snapshots, last one standing ---
