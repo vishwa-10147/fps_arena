@@ -309,3 +309,5 @@ body.playing .overlay { cursor: default; }
   background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; }
 #slots i { color: #4fd1c5; font-style: normal; font-size: 11px; }
 @media (max-width: 720px) { .bagCols { grid-template-columns: 1fr; } }
+#boostTrack { position: absolute; left: 60px; bottom: 46px; width: 220px; height: 5px; background: rgba(0,0,0,0.45); border-radius: 3px; overflow: hidden; }
+#boostBar { height: 100%; width: 0; background: linear-gradient(90deg, #ffd34d, #ff9d2e); }

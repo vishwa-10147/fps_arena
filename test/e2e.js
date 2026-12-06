@@ -500,6 +500,35 @@ async function main() {
   ok(dropped && maxInv().slots[0] === null && maxInv().bag.includes(target?.k), 'dropping the gun leaves it on the ground; its attachment goes to the backpack');
   max.send({ t: 'pickup', id: dropped?.items.find((it) => it.k === 'pistol').id }); await sleep(250);
   ok(maxInv().slots.includes('pistol') && maxInv().ammo[maxInv().slots.indexOf('pistol')] === 12, 'picking the gun back up, with a full magazine');
+  // walk to the closest item of some kinds with a clear lane, and pick it up
+  const fetchLoot = async (kinds) => {
+    const from = maxMe(), gone = new Set(max.events.filter((m) => m.t === 'lootDel').map((m) => m.id));
+    const lane = (it) => {
+      const L = Math.hypot(it.x - from.x, it.z - from.z), dx = (it.x - from.x) / L, dz = (it.z - from.z) / L;
+      return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, from.x - dz * o, from.z + dx * o, dx, dz, L, mw.arena.half) >= L);
+    };
+    const it = mw.loot.filter((i) => kinds.includes(i.k) && !gone.has(i.id) && lane(i))
+      .sort((a, b) => Math.hypot(a.x - from.x, a.z - from.z) - Math.hypot(b.x - from.x, b.z - from.z))[0];
+    for (let i = 0; i < 600 && it; i++) {
+      const p = maxMe(), L = Math.hypot(it.x - p.x, it.z - p.z);
+      if (L < 1.5) break;
+      const step = Math.min(0.6, L);
+      max.send({ t: 'state', x: p.x + (it.x - p.x) / L * step, y: 0, z: p.z + (it.z - p.z) / L * step, yaw: 0, pitch: 0 });
+      await sleep(60);
+    }
+    max.send({ t: 'pickup', id: it?.id });
+    await max.waitFor((m) => m.t === 'lootDel' && m.id === it?.id, 2000, 'picked up ' + kinds);
+    await sleep(150);
+    return it;
+  };
+  const wear = await fetchLoot(['kevlar', 'helmet']);
+  ok(wear && (wear.k === 'kevlar' ? maxInv().armor === 100 : maxInv().helm === 100), `a ${wear?.k === 'kevlar' ? 'vest' : 'helmet'} gives 100 armor points`);
+  const boostItem = await fetchLoot(['drink', 'pills']);
+  ok(boostItem && maxInv().heals[boostItem.k] === 1, `picked up ${mw.heals[boostItem?.k]?.name}`);
+  max.send({ t: 'heal', k: boostItem?.k });
+  await sleep(200);
+  const b0 = maxInv().boost;
+  ok(b0 === mw.heals[boostItem?.k]?.boost && maxInv().heals[boostItem?.k] === 0, `using it fills the boost bar (${b0})`);
   max.close(); sp.kill();
 
   // --- battle royale (server side): own map, zone in snapshots, last one standing ---

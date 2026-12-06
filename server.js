@@ -82,12 +82,18 @@ const ATTACH = {
 // what lies on the ground in battle royale, and how often (weights)
 const LOOT_WEIGHTS = {
   smg: 10, shotgun: 8, rifle: 9, lmg: 3, sniper: 3, deagle: 6,
-  ammo: 14, kevlar: 6, helmet: 4, medkit: 12, grip: 6, scope2: 6, scope4: 3, extmag: 5,
+  ammo: 14, kevlar: 7, helmet: 6, medkit: 9, drink: 10, pills: 6, grip: 6, scope2: 6, scope4: 3, extmag: 5,
 };
 const PICKUP_RANGE = 2.6; // m from the player's feet
 const BAG_SLOTS = 8;      // spare attachments you can carry
-const MAX_MEDS = 5;
-const MEDKIT_HP = 50;
+// healing: a med kit heals at once; drinks and painkillers fill the boost bar, which heals BOOST_RATE hp a second as it drains
+const HEALS = {
+  medkit: { name: 'Med kit',      icon: '✚', max: 5, hp: 50 },
+  drink:  { name: 'Energy drink', icon: '⚡', max: 5, boost: 40 },
+  pills:  { name: 'Painkillers',  icon: '💊', max: 3, boost: 60 },
+};
+const BOOST_RATE = 2;
+const noHeals = () => ({ medkit: 0, drink: 0, pills: 0 });
 const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
 const MAX_PEN_WALLS = 2;
 
@@ -319,7 +325,7 @@ function makePlayer(room, name, color, ws, isBot) {
     kills: 0, deaths: 0,
     lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0, protectedUntil: 0,
     ammo: [0, 0], reserve: [0, 0], reloadUntil: 0, // server-side magazine + spare rounds per slot
-    att: [{}, {}], bag: [], meds: 0, lastHealAt: 0, // battle royale: attachments per gun slot, spare attachments, med kits
+    att: [{}, {}], bag: [], heals: noHeals(), boost: 0, helmetHp: 0, lastHealAt: 0, // battle royale: attachments per gun slot, spare attachments, heal items, boost, helmet points
     money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
     armor: 0, helmet: false, ammoRefills: 0,
     stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
@@ -364,8 +370,8 @@ function respawn(pl) {
   // bought guns and armor are lost on death
   pl.slots = ['pistol', null];
   pl.cur = 0;
-  pl.armor = 0; pl.helmet = false;
-  pl.att = [{}, {}]; pl.bag = []; pl.meds = 0;
+  pl.armor = 0; pl.helmet = false; pl.helmetHp = 0;
+  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals(); pl.boost = 0;
   pl.protectedUntil = now() + SPAWN_PROTECT_MS;
   if (pl.isBot && isBr(pl.room)) pl.slots = [BR_BOT_GUNS[Math.floor(Math.random() * BR_BOT_GUNS.length)], 'pistol'];
   else if (pl.isBot) botBuy(pl);
@@ -410,7 +416,7 @@ function handleReload(pl) {
 const sendAmmo = (pl) => pl.ws && send(pl.ws, { t: 'ammo', slot: pl.cur, mag: pl.ammo[pl.cur], reserve: pl.reserve[pl.cur] });
 function sendInv(pl) {
   if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills,
-    att: pl.att, bag: pl.bag, meds: pl.meds, ammo: pl.ammo, reserve: pl.reserve });
+    att: pl.att, bag: pl.bag, heals: pl.heals, boost: Math.round(pl.boost), helm: Math.round(pl.helmetHp), ammo: pl.ammo, reserve: pl.reserve });
 }
 
 /* ------------------------------------------------------------------- loot */
@@ -446,13 +452,14 @@ function stripGun(pl, i) {
   pl.att[i] = {};
   return spill;
 }
-// battle royale death: guns, med kits and spare attachments fall where you died
+// battle royale death: guns, heal items and spare attachments fall where you died
 function dropAll(pl) {
   if (!pl.room.loot) return;
   const kinds = [];
   for (let i = 0; i < 2; i++) if (pl.slots[i] && pl.slots[i] !== 'pistol') { kinds.push(pl.slots[i], ...Object.values(pl.att[i])); }
-  kinds.push(...pl.bag, ...Array(pl.meds).fill('medkit'));
-  pl.att = [{}, {}]; pl.bag = []; pl.meds = 0;
+  kinds.push(...pl.bag);
+  for (const k in pl.heals) kinds.push(...Array(pl.heals[k]).fill(k));
+  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals();
   dropAt(pl, kinds);
 }
 // returns false when the player can't take it (full, or already has better); the item then stays on the ground
@@ -473,18 +480,18 @@ function giveItem(pl, k) {
     if (pl.slots[i] && !pl.att[i][part]) pl.att[i][part] = k; // fits the gun in hand: attach straight away
     else if (pl.bag.length < BAG_SLOTS) pl.bag.push(k);
     else return false;
-  } else if (k === 'medkit') {
-    if (pl.meds >= MAX_MEDS) return false;
-    pl.meds++;
+  } else if (HEALS[k]) {
+    if (pl.heals[k] >= HEALS[k].max) return false;
+    pl.heals[k]++;
   } else if (k === 'ammo') {
     pl.ammoRefills++; // client refills its spare rounds when this counter changes
     for (let i = 0; i < 2; i++) if (pl.slots[i]) pl.reserve[i] = WEAPONS[pl.slots[i]].reserve;
-  } else if (k === 'kevlar') {
+  } else if (k === 'kevlar') { // vest: 100 extra points for chest and stomach
     if (pl.armor >= 100) return false;
     pl.armor = 100;
-  } else if (k === 'helmet') {
-    if (pl.armor >= 100 && pl.helmet) return false;
-    pl.armor = 100; pl.helmet = true;
+  } else if (k === 'helmet') { // helmet: 100 extra points for the head
+    if (pl.helmetHp >= 100) return false;
+    pl.helmetHp = 100; pl.helmet = true;
   } else return false;
   return true;
 }
@@ -493,7 +500,7 @@ function handlePickup(pl, id) {
   if (!pl || !pl.alive || !room.loot) return;
   const item = room.loot.get(Number(id));
   if (!item || Math.hypot(item.x - pl.x, item.z - pl.z) > PICKUP_RANGE) return;
-  if (!giveItem(pl, item.k)) return send(pl.ws, { t: 'buyfail', why: item.k === 'medkit' ? 'Med kits full' : 'Can\'t carry that' });
+  if (!giveItem(pl, item.k)) return send(pl.ws, { t: 'buyfail', why: HEALS[item.k] ? HEALS[item.k].name + ' full' : item.k === 'kevlar' || item.k === 'helmet' ? 'Already wearing one' : 'Can\'t carry that' });
   room.loot.delete(item.id);
   broadcast(room, { t: 'lootDel', id: item.id });
   sendInv(pl);
@@ -519,7 +526,7 @@ function handleUnequip(pl, slot, part) {
   }
   sendInv(pl);
 }
-// drop a gun (slot), a spare attachment (bag index) or one med kit
+// drop a gun (slot), a spare attachment (bag index) or one heal item ({ heal: kind })
 function handleDrop(pl, m) {
   if (!pl || !pl.alive || !pl.room.loot) return;
   if (m.slot === 0 || m.slot === 1) {
@@ -532,18 +539,20 @@ function handleDrop(pl, m) {
     dropAt(pl, [k, ...spill]);
   } else if (Number.isInteger(m.bag) && pl.bag[m.bag]) {
     dropAt(pl, pl.bag.splice(m.bag, 1));
-  } else if (m.meds && pl.meds > 0) {
-    pl.meds--;
-    dropAt(pl, ['medkit']);
+  } else if (Object.hasOwn(HEALS, m.heal) && pl.heals[m.heal] > 0) {
+    pl.heals[m.heal]--;
+    dropAt(pl, [m.heal]);
   } else return;
   sendInv(pl);
 }
-function handleHeal(pl) {
-  const t = now();
-  if (!pl || !pl.alive || pl.meds <= 0 || pl.hp >= START_HP || t - pl.lastHealAt < 1000) return;
+function handleHeal(pl, k) {
+  const t = now(), h = Object.hasOwn(HEALS, k) && HEALS[k];
+  if (!pl || !pl.alive || !h || pl.heals[k] <= 0 || t - pl.lastHealAt < 1000) return;
+  if (h.hp ? pl.hp >= START_HP : pl.boost >= 100) return; // nothing to gain
   pl.lastHealAt = t;
-  pl.meds--;
-  pl.hp = Math.min(START_HP, pl.hp + MEDKIT_HP);
+  pl.heals[k]--;
+  if (h.hp) pl.hp = Math.min(START_HP, pl.hp + h.hp);
+  else pl.boost = Math.min(100, pl.boost + h.boost);
   sendInv(pl);
 }
 
@@ -734,7 +743,7 @@ function updateZone(room, t) {
     if (!p.alive || Math.hypot(p.x - zn.x, p.z - zn.z) <= zn.r) continue;
     p.hp -= dmg;
     p.lastHurtAt = t;
-    if (p.ws) send(p.ws, { t: 'hurt', dmg, hp: Math.max(0, p.hp), armor: Math.round(p.armor), helmet: p.helmet, by: 'the zone' });
+    if (p.ws) send(p.ws, { t: 'hurt', dmg, hp: Math.max(0, Math.round(p.hp)), armor: Math.round(p.armor), helmet: p.helmet, helm: Math.round(p.helmetHp), by: 'the zone' });
     if (p.hp <= 0) kill(p, null, false, 'the zone');
     if (room.matchEnded) return;
   }
@@ -829,6 +838,15 @@ function traceBullet(pl, wp, ox, oy, oz, dx, dy, dz) {
 
 // armor soaks part of chest/stomach damage (and head damage with a helmet), wearing down as it does
 function applyDamage(victim, dmg, part, wp) {
+  if (isBr(victim.room)) { // battle royale: the vest and the helmet are 100 extra points for the parts they cover
+    const pool = part === 'head' ? 'helmetHp' : part === 'chest' || part === 'stomach' ? 'armor' : null;
+    if (pool && victim[pool] > 0) {
+      const soak = Math.min(victim[pool], dmg);
+      victim[pool] -= soak; dmg -= soak;
+      victim.helmet = victim.helmetHp > 0;
+    }
+    return Math.round(dmg);
+  }
   let hpDmg = dmg;
   const covered = part === 'chest' || part === 'stomach' || (part === 'head' && victim.helmet);
   if (victim.armor > 0 && covered) {
@@ -894,7 +912,7 @@ function handleShoot(pl, msg, bot = false) {
     victim.nextRegenAt = 0;
     if (victim.isBot && foes(victim, pl)) victim.ai.target = victim.ai.target || pl; // bots turn toward enemies who shot them
     if (pl.ws) send(pl.ws, { t: 'hitc', part: e.part, dmg: e.hp });
-    if (victim.ws) send(victim.ws, { t: 'hurt', dmg: e.hp, hp: Math.max(0, victim.hp), armor: Math.round(victim.armor), helmet: victim.helmet, by: pl.name, from: [r2(pl.x), r2(pl.z)] });
+    if (victim.ws) send(victim.ws, { t: 'hurt', dmg: e.hp, hp: Math.max(0, Math.round(victim.hp)), armor: Math.round(victim.armor), helmet: victim.helmet, helm: Math.round(victim.helmetHp), by: pl.name, from: [r2(pl.x), r2(pl.z)] });
     if (victim.hp <= 0) kill(victim, pl, e.head);
   }
 }
@@ -1119,7 +1137,7 @@ function snapshotPlayers(room) {
       i: p.id, n: p.name, c: p.color, sp: p.protectedUntil > now() ? 1 : 0,
       x: r2(p.x), y: r2(p.y), z: r2(p.z),
       w: r3(p.yaw), h: r3(p.pitch),
-      hp: p.hp, k: p.kills, d: p.deaths,
+      hp: Math.round(p.hp), k: p.kills, d: p.deaths,
       a: p.alive ? 1 : 0, b: p.isBot ? 1 : 0,
       g: p.slots[p.cur], s: p.stance, l: r2(p.lean), tm: p.team,
     });
@@ -1221,7 +1239,7 @@ function sendWelcome(p) {
     timeLeft: room.endsAt ? Math.max(0, room.endsAt - now()) : 0,
     spectate: !p.alive,
     loot: room.loot ? [...room.loot.values()] : undefined,
-    attach: ATTACH, bagSlots: BAG_SLOTS, maxMeds: MAX_MEDS, pickupRange: PICKUP_RANGE,
+    attach: ATTACH, heals: HEALS, boostRate: BOOST_RATE, bagSlots: BAG_SLOTS, pickupRange: PICKUP_RANGE,
     team: p.team,
     weapons: WEAPONS,
     gear: GEAR,
@@ -1412,7 +1430,7 @@ wss.on('connection', (ws) => {
         handleDrop(pl, m);
         break;
       case 'heal':
-        handleHeal(pl);
+        handleHeal(pl, m.k || 'medkit');
         break;
       case 'buy':
         handleBuy(pl, String(m.w));
@@ -1480,6 +1498,11 @@ function tickRoom(room, t, dt) {
     if (!br && p.alive && p.hp < START_HP && t - p.lastHurtAt >= REGEN_DELAY_MS && t >= p.nextRegenAt) {
       p.hp = Math.min(START_HP, p.hp + REGEN_HP);
       p.nextRegenAt = t + REGEN_EVERY_MS;
+    }
+    if (br && p.alive && p.boost > 0) { // boost heals slowly as it drains
+      const d = Math.min(p.boost, BOOST_RATE * dt);
+      p.boost -= d;
+      p.hp = Math.min(START_HP, p.hp + d);
     }
   }
   updateBots(room, t, dt);
