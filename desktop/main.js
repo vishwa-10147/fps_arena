@@ -47,7 +47,7 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
     { label: 'Game', submenu: [
-      { label: 'Home (my server)', accelerator: 'CmdOrCtrl+H', click: goHome },
+      { label: 'Home (my server)', accelerator: process.platform === 'darwin' ? 'Cmd+Shift+H' : 'Ctrl+H', click: goHome }, // Cmd+H is Hide on macOS
       { label: 'Go online (invite friends anywhere)', click: goOnline },
       { type: 'separator' },
       { role: 'togglefullscreen' },

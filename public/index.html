@@ -52,6 +52,7 @@
   </div>
 
   <div id="banner"></div>
+  <div id="matchTimer" class="hidden"></div>
   <div id="chat">
     <div id="chatLog" class="chatLog"></div>
     <input id="chatInput" class="field chatInput hidden" maxlength="120" placeholder="Say something (Enter to send, Esc to cancel)" autocomplete="off" aria-label="Chat">
@@ -72,7 +73,11 @@
       <input id="linkInput" class="field" placeholder="Paste a friend's invite link" autocomplete="off" spellcheck="false" aria-label="Invite link">
       <button id="linkBtn" class="menuBtn">JOIN</button>
     </div>
-    <label class="sens">Mouse sensitivity <input type="range" class="sensSlider" min="0.2" max="3" step="0.05"> <output class="sensVal"></output></label>
+    <div id="roomBrowser">
+      <h3>OPEN ROOMS</h3>
+      <div id="roomList" class="dim">Looking for rooms…</div>
+    </div>
+    <button class="menuBtn settingsBtn">&#9881; Settings</button>
     <div class="controls">
       <b>WASD</b> move &nbsp;&middot;&nbsp; <b>Shift</b> sprint &nbsp;&middot;&nbsp; <b>Space</b> jump<br>
       <b>C</b> crouch (<b>Shift</b>+<b>C</b> slide) &nbsp;&middot;&nbsp; <b>Z</b> prone &nbsp;&middot;&nbsp; <b>Q</b> <b>E</b> lean<br>
@@ -85,7 +90,7 @@
 </div>
 
 <div id="lobby" class="overlay hidden">
-  <div class="panel wide">
+  <div class="panel wide lobbyPanel">
     <h2>ROOM <span id="roomCode"></span></h2>
     <button class="menuBtn inviteCopy">&#128279; Copy invite link</button>
     <div class="inviteText dim"></div>
@@ -97,13 +102,21 @@
       </div>
       <div id="lobbySettings">
         <h3>MATCH <span id="hostNote" class="dim"></span></h3>
-        <label>Map <select id="setMap"></select></label>
         <label>Mode <select id="setMode"><option value="ffa">Free-for-all</option><option value="tdm">Team deathmatch</option></select></label>
         <label>Kills to win <select id="setKtw"></select></label>
         <label>Bots <select id="setBots"></select></label>
         <label>Bot skill <select id="setSkill"></select></label>
+        <label>Max players <select id="setMax"></select></label>
+        <label>Time limit <select id="setTime"></select></label>
+        <label>Start money <select id="setMoney"></select></label>
+        <label>Respawn time <select id="setRespawn"></select></label>
+        <label class="chk">Friendly fire (team mode) <input type="checkbox" id="setFF"></label>
+        <label class="chk">Private (hidden from room list) <input type="checkbox" id="setPrivate"></label>
+        <label class="chk">Players vote for the map <input type="checkbox" id="setVote"></label>
       </div>
     </div>
+    <h3 class="mapHead">MAP <span id="mapNote" class="dim"></span></h3>
+    <div id="mapCards"></div>
     <div id="lobbyChatLog" class="chatLog"></div>
     <input id="lobbyChatInput" class="field chatInput" maxlength="120" placeholder="Chat with the room (Enter to send)" autocomplete="off" aria-label="Lobby chat">
     <button id="readyBtn" class="menuBtn primary">READY</button>
@@ -126,7 +139,7 @@
   <div class="panel small">
     <h2>ELIMINATED</h2>
     <p id="killerLine"></p>
-    <p class="dim">Respawning in <span id="respawnTimer">3</span>&hellip;</p>
+    <p class="dim">Respawning in <span id="respawnTimer"></span>&hellip;</p>
   </div>
 </div>
 
@@ -136,10 +149,28 @@
     <button id="resumeBtn" class="menuBtn primary">&#9654; Resume</button>
     <button class="menuBtn inviteCopy">&#128279; Invite friends (copy link)</button>
     <div class="inviteText dim"></div>
+    <button class="menuBtn settingsBtn">&#9881; Settings</button>
     <button id="exitBtn" class="menuBtn danger">&#10006; Exit to main menu</button>
-    <label class="sens">Mouse sensitivity <input type="range" class="sensSlider" min="0.2" max="3" step="0.05"> <output class="sensVal"></output></label>
   </div>
 </div>
+
+<div id="settings" class="overlay hidden">
+  <div class="panel">
+    <h2>SETTINGS</h2>
+    <div class="tabs" role="tablist">
+      <button data-tab="controls" class="on" role="tab">CONTROLS</button>
+      <button data-tab="crosshair" role="tab">CROSSHAIR</button>
+      <button data-tab="video" role="tab">VIDEO</button>
+      <button data-tab="audio" role="tab">AUDIO</button>
+    </div>
+    <div id="setBody" class="tabBody"></div>
+    <div class="setFoot">
+      <button id="setReset" class="menuBtn">Reset this tab</button>
+      <button id="setClose" class="menuBtn primary">Done (Esc)</button>
+    </div>
+  </div>
+</div>
+<div id="stats"></div>
 
 <script type="module" src="/client.js"></script>
 </body>

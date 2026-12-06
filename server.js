@@ -24,11 +24,18 @@ const CEIL = 20;                  // rays stop at this height
 const P_RADIUS = 0.5;             // player capsule radius (XZ)
 const EYE = 1.6;                  // eye height above feet
 const MOVE_SPEED = 7.5;           // units/s (used for validation + bots)
-const RESPAWN_MS = 3000;
 const START_HP = 100;
 const KILLS_TO_WIN = Number(process.env.KILLS_TO_WIN) || 15; // default for new rooms; env override is for quick testing
 const KTW_OPTIONS = [5, 10, 15, 20, 30, 50];
-const MAX_PLAYERS = 12;           // per room, bots included
+const MAX_PLAYERS = 12;           // per room, bots included (hard cap; hosts can pick lower)
+// host-pickable match options (lobby). Anything a client sends must be in these lists.
+const OPTIONS = {
+  maxPlayers: [2, 4, 6, 8, 10, 12],
+  time: [0, 5, 10, 15, 20],          // minutes; 0 = no time limit
+  money: [800, 1600, 3000, 5000, 9000],
+  respawn: [1, 3, 5, 10],            // seconds
+};
+const TIME_UNIT_MS = Number(process.env.TIME_UNIT_MS) || 60000; // env override is for quick testing
 const TEAM_COLORS = [0xff5a5a, 0x5ab6ff]; // team deathmatch: red, blue
 
 const COLORS = [0xff5a5a, 0x5ab6ff, 0xffd25a, 0x7dff8a, 0xd28aff, 0x5affd2, 0xff8a5a, 0xffffff, 0x8a9bff, 0xff5ad2];
@@ -161,8 +168,9 @@ function makeRoom() {
   do { code = Array.from({ length: 4 }, () => A[Math.floor(Math.random() * A.length)]).join(''); } while (rooms.has(code));
   const room = {
     code, players: new Map(), hostId: null, phase: 'lobby',
-    settings: { map: 0, mode: 'ffa', skill: 'normal', ktw: KILLS_TO_WIN, bots: 3 },
-    map: MAPS[0], matchEnded: false, teamKills: [0, 0], nextColor: 0, endTimer: null,
+    settings: { map: 0, mode: 'ffa', skill: 'normal', ktw: KILLS_TO_WIN, bots: 3,
+      maxPlayers: 12, time: 0, money: START_MONEY, respawn: 3, ff: false, private: false, vote: true },
+    map: MAPS[0], matchEnded: false, teamKills: [0, 0], nextColor: 0, endTimer: null, endsAt: 0,
   };
   rooms.set(code, room);
   return room;
@@ -270,7 +278,7 @@ function makePlayer(room, name, color, ws, isBot) {
   return {
     id: (isBot ? 'b' : 'p') + (nextId++),
     name, color, ws, isBot, room,
-    team: null, side: 0, ready: false, // side = team picked in the lobby; team = side in team mode, else null
+    team: null, side: 0, ready: false, vote: null, // vote = map index this player voted for // side = team picked in the lobby; team = side in team mode, else null
     lastChatAt: 0,
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0,
     hp: START_HP, alive: true,
@@ -356,16 +364,18 @@ function handleSwitch(pl, slot) {
 function startMatch(room) {
   if (room.phase !== 'lobby') return; // Start and the last Ready can arrive together
   const st = room.settings;
+  if (st.vote) st.map = votedMap(room);
   room.phase = 'playing';
   room.map = MAPS[st.map];
+  room.endsAt = st.time ? now() + st.time * TIME_UNIT_MS : 0;
   room.matchEnded = false;
   room.teamKills = [0, 0];
   for (const p of room.players.values()) {
     p.team = st.mode === 'tdm' ? p.side : null;
     if (p.team !== null) p.color = TEAM_COLORS[p.team];
-    p.kills = 0; p.deaths = 0; p.money = START_MONEY; p.ammoRefills = 0;
+    p.kills = 0; p.deaths = 0; p.money = st.money; p.ammoRefills = 0;
   }
-  const want = Math.min(st.bots, MAX_PLAYERS - room.players.size);
+  const want = Math.min(st.bots, st.maxPlayers - room.players.size);
   for (let i = 0; i < want; i++) addBot(room);
   for (const p of room.players.values()) {
     if (p.isBot) continue;
@@ -380,12 +390,41 @@ function backToLobby(room) {
   if (!rooms.has(room.code)) return;
   for (const p of [...room.players.values()]) {
     if (p.isBot) room.players.delete(p.id);
-    else { p.ready = false; p.alive = false; p.team = null; p.color = COLORS[room.nextColor++ % COLORS.length]; }
+    else { p.ready = false; p.vote = null; p.alive = false; p.team = null; p.color = COLORS[room.nextColor++ % COLORS.length]; }
   }
   room.settings.map = (room.settings.map + 1) % MAPS.length;
   room.phase = 'lobby';
   room.matchEnded = false;
+  room.endsAt = 0;
   sendLobby(room);
+}
+
+// most-voted map; a tie (or no votes) keeps the host's pick
+function votedMap(room) {
+  const n = MAPS.map(() => 0);
+  for (const p of humansOf(room)) if (p.vote !== null) n[p.vote]++;
+  let best = room.settings.map;
+  n.forEach((c, i) => { if (c > n[best]) best = i; });
+  return best;
+}
+
+// one way a match ends: by score (kill) or by the clock (tickRoom)
+function endMatch(room, name) {
+  if (room.matchEnded) return;
+  room.matchEnded = true;
+  broadcast(room, { t: 'winner', name, next: MAPS[(room.settings.map + 1) % MAPS.length].name, vote: room.settings.vote });
+  room.endTimer = setTimeout(() => backToLobby(room), 5000);
+}
+
+// time's up: best team, or the player with most kills (fewest deaths breaks ties)
+function leaderName(room) {
+  if (room.settings.mode === 'tdm') {
+    const [r, b] = room.teamKills;
+    return r === b ? 'NOBODY (DRAW)' : r > b ? 'RED TEAM' : 'BLUE TEAM';
+  }
+  let top = null;
+  for (const p of room.players.values()) if (!top || p.kills > top.kills || (p.kills === top.kills && p.deaths < top.deaths)) top = p;
+  return top ? top.name : 'NOBODY';
 }
 
 function kill(victim, killer, head) {
@@ -393,21 +432,16 @@ function kill(victim, killer, head) {
   victim.alive = false;
   victim.hp = 0;
   victim.deaths++;
-  victim.respawnAt = now() + RESPAWN_MS;
-  if (killer && killer !== victim) {
+  victim.respawnAt = now() + room.settings.respawn * 1000;
+  if (killer && foes(killer, victim)) { // team kills (friendly fire on) pay nothing and don't score
     killer.kills++;
     killer.money = Math.min(MAX_MONEY, killer.money + KILL_REWARD + (head ? HEAD_BONUS : 0));
     sendInv(killer);
     if (killer.team !== null) room.teamKills[killer.team]++;
     const score = killer.team !== null ? room.teamKills[killer.team] : killer.kills;
-    if (!room.matchEnded && score >= room.settings.ktw) {
-      room.matchEnded = true;
-      const name = killer.team !== null ? (killer.team ? 'BLUE TEAM' : 'RED TEAM') : killer.name;
-      broadcast(room, { t: 'winner', name, next: MAPS[(room.settings.map + 1) % MAPS.length].name });
-      room.endTimer = setTimeout(() => backToLobby(room), 5000);
-    }
+    if (score >= room.settings.ktw) endMatch(room, killer.team !== null ? (killer.team ? 'BLUE TEAM' : 'RED TEAM') : killer.name);
   }
-  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : 'the arena', head: !!head, w: killer ? killer.slots[killer.cur] : null });
+  broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : 'the arena', head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: room.settings.respawn * 1000 });
 }
 
 /* ---------------------------------------------------------------- shooting */
@@ -463,7 +497,7 @@ function traceBullet(pl, wp, ox, oy, oz, dx, dy, dz) {
   // closest hit zone of any other player before stopT
   let bestT = stopT, victim = null, part = null;
   for (const p of players.values()) {
-    if (!foes(pl, p) || !p.alive) continue;
+    if (p === pl || !p.alive || (!pl.room.settings.ff && !foes(pl, p))) continue; // friendly fire off: teammates are see-through
     const [lx, lz] = leanShift(p);
     const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
     for (const [zone, h, r, fwd] of STANCES[p.stance].zones) {
@@ -537,7 +571,7 @@ function handleShoot(pl, msg) {
     victim.hp -= e.hp;
     victim.lastHurtAt = t;
     victim.nextRegenAt = 0;
-    if (victim.isBot) victim.ai.target = victim.ai.target || pl; // bots turn toward whoever shot them
+    if (victim.isBot && foes(victim, pl)) victim.ai.target = victim.ai.target || pl; // bots turn toward enemies who shot them
     if (pl.ws) send(pl.ws, { t: 'hitc', part: e.part, dmg: e.hp });
     if (victim.ws) send(victim.ws, { t: 'hurt', dmg: e.hp, hp: Math.max(0, victim.hp), armor: Math.round(victim.armor), helmet: victim.helmet, by: pl.name, from: [r2(pl.x), r2(pl.z)] });
     if (victim.hp <= 0) kill(victim, pl, e.head);
@@ -784,6 +818,15 @@ const server = http.createServer((req, res) => {
       return res.end(JSON.stringify({ url: tunnelUrl || (lanIps()[0] ? `http://${lanIps()[0]}:${PORT}` : ''), online: !!tunnelUrl }));
     }
 
+    if (pathname === '/api/rooms') { // public rooms for the menu's room browser
+      const list = [...rooms.values()].filter((r) => !r.settings.private).map((r) => ({
+        code: r.code, host: (r.players.get(r.hostId) || {}).name || '?', map: MAPS[r.settings.map].name,
+        mode: r.settings.mode, players: humansOf(r).length, max: r.settings.maxPlayers, phase: r.phase,
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+      return res.end(JSON.stringify(list));
+    }
+
     let filePath, root;
     if (pathname.startsWith('/vendor/three/addons/')) {
       root = THREE_ADDONS;
@@ -814,6 +857,13 @@ const server = http.createServer((req, res) => {
 /* --------------------------------------------------------------- websocket */
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
+function dropBot(room) {
+  const b = [...room.players.values()].find((p) => p.isBot);
+  if (!b) return;
+  room.players.delete(b.id);
+  broadcast(room, { t: 'leave', id: b.id });
+}
+
 function sendWelcome(p) {
   const room = p.room;
   send(p.ws, {
@@ -825,6 +875,7 @@ function sendWelcome(p) {
     eye: EYE,
     ktw: room.settings.ktw,
     mode: room.settings.mode,
+    timeLeft: room.endsAt ? Math.max(0, room.endsAt - now()) : 0,
     team: p.team,
     weapons: WEAPONS,
     gear: GEAR,
@@ -839,8 +890,9 @@ function sendWelcome(p) {
 function sendLobby(room) {
   const base = {
     t: 'lobby', code: room.code, host: room.hostId, phase: room.phase, settings: room.settings,
-    maps: MAPS.map((m) => m.name), skills: Object.keys(BOT_SKILLS), ktws: KTW_OPTIONS, maxBots: MAX_PLAYERS - 1,
-    players: humansOf(room).map((p) => ({ i: p.id, n: p.name, ready: p.ready, side: p.side })),
+    maps: MAPS.map((m) => ({ name: m.name, half: m.half, boxes: m.boxes, ground: m.theme.ground[0] })), // for the map cards
+    skills: Object.keys(BOT_SKILLS), ktws: KTW_OPTIONS, options: OPTIONS,
+    players: humansOf(room).map((p) => ({ i: p.id, n: p.name, ready: p.ready, side: p.side, vote: p.vote })),
   };
   for (const p of humansOf(room)) send(p.ws, { ...base, you: p.id });
 }
@@ -860,6 +912,7 @@ function addHuman(room, ws, rawName) {
   if (room.phase === 'playing') { // drop straight into the running match
     p.team = room.settings.mode === 'tdm' ? p.side : null;
     if (p.team !== null) p.color = TEAM_COLORS[p.team];
+    p.money = room.settings.money;
     respawn(p);
     sendWelcome(p);
   } else {
@@ -875,7 +928,11 @@ function applySettings(room, m) {
   if (m.mode === 'ffa' || m.mode === 'tdm') st.mode = m.mode;
   if (Object.hasOwn(BOT_SKILLS, m.skill)) st.skill = m.skill;
   if (KTW_OPTIONS.includes(m.ktw)) st.ktw = m.ktw;
+  if (OPTIONS.maxPlayers.includes(m.maxPlayers) && m.maxPlayers >= humansOf(room).length) st.maxPlayers = m.maxPlayers;
   if (Number.isInteger(m.bots) && m.bots >= 0 && m.bots <= MAX_PLAYERS - 1) st.bots = m.bots;
+  st.bots = Math.min(st.bots, st.maxPlayers - 1);
+  for (const k of ['time', 'money', 'respawn']) if (OPTIONS[k].includes(m[k])) st[k] = m[k];
+  for (const k of ['ff', 'private', 'vote']) if (typeof m[k] === 'boolean') st[k] = m[k];
 }
 
 wss.on('connection', (ws) => {
@@ -902,7 +959,8 @@ wss.on('connection', (ws) => {
         const code = String(m.room || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
         const r = rooms.get(code);
         if (!r) return send(ws, { t: 'error', why: 'Room ' + (code || '?') + ' not found' });
-        if (r.players.size >= MAX_PLAYERS) return send(ws, { t: 'full' });
+        if (humansOf(r).length >= r.settings.maxPlayers) return send(ws, { t: 'full' });
+        if (r.players.size >= r.settings.maxPlayers) dropBot(r); // a bot gives its slot to a human
         addHuman(r, ws, m.name);
         break;
       }
@@ -913,6 +971,15 @@ wss.on('connection', (ws) => {
         else sendLobby(room);
         break;
       }
+      case 'vote': {
+        if (!inLobby || !Number.isInteger(m.map) || m.map < 0 || m.map >= MAPS.length) return;
+        pl.vote = m.map;
+        sendLobby(room);
+        break;
+      }
+      case 'ping':
+        send(ws, { t: 'pong', c: Number(m.c) || 0 });
+        break;
       case 'side': {
         if (!inLobby) return;
         pl.side = m.side ? 1 : 0;
@@ -1029,6 +1096,7 @@ setInterval(() => {
 }, TICK_MS);
 
 function tickRoom(room, t, dt) {
+  if (room.endsAt && t >= room.endsAt && !room.matchEnded) endMatch(room, leaderName(room));
   for (const p of room.players.values()) {
     if (!p.alive && t >= p.respawnAt) respawn(p);
     // health regen: 10s without damage, then +REGEN_HP every 2s (clients read hp from snapshots)
