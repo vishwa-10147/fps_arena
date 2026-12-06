@@ -18,6 +18,7 @@ Then open the printed URL:
 
 - **You:** http://localhost:3000
 - **Friends on your Wi-Fi/LAN:** the `Network:` URL shown at startup (e.g. `http://192.168.50.171:3000`)
+  - Your PC on two networks (say cable and Wi-Fi)? The room's invite box has a picker: choose the network your friends are on before copying the link. Wi-Fi is picked first.
   - If they can't connect, allow Node.js through the Windows Defender firewall prompt (or add an inbound rule for TCP port 3000).
 
 ## Settings
@@ -131,7 +132,7 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (79 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (83 checks).
 
 ## Credits
 

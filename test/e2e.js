@@ -84,6 +84,24 @@ function rayBoxes2D(boxes, ox, oz, dx, dz, maxD, H = 30) {
   return best;
 }
 
+// c walks toward (x, z) until within reach, sidestepping when something is in the way; false = stuck for good
+async function walkTo(c, me, x, z, reach, ms = 25000) {
+  let side = 1, stuck = 0, last = null, flips = 0;
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    const p = me(), dx = x - p.x, dz = z - p.z, L = Math.hypot(dx, dz);
+    if (L < reach) return true;
+    stuck = last && Math.hypot(p.x - last.x, p.z - last.z) < 0.05 ? stuck + 1 : 0;
+    last = p;
+    if (stuck > 8) { side = -side; stuck = 0; if (++flips > 6) return false; }
+    const clear = rayBoxes2D(c.welcome.boxes, p.x, p.z, dx / L, dz / L, L, c.welcome.arena.half) >= L - 0.1;
+    const step = Math.min(0.6, L), sx = clear ? 0 : -dz / L * 0.6 * side, sz = clear ? 0 : dx / L * 0.6 * side;
+    c.send({ t: 'state', x: p.x + dx / L * step + sx, y: 0, z: p.z + dz / L * step + sz, yaw: Math.atan2(-dx, -dz), pitch: 0 });
+    await sleep(60);
+  }
+  return false;
+}
+
 // a walks up to b and fires at b's chest whenever the line is clear; returns how many clear shots were fired
 async function duel(a, b, stop = () => false, ms = 15000) {
   const me = () => a.lastSnap && a.lastSnap.ps.find((p) => p.i === a.welcome.id);
@@ -441,7 +459,8 @@ async function main() {
   ok(closed, 'a client flooding the server is disconnected');
 
   // --- spawn protection: a second server with protection on (the main one runs with it off) ---
-  const sp = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3124', SPAWN_PROTECT_MS: '1500' }, stdio: 'ignore' });
+  // zone 10x slower here: the loot and car checks walk a lot
+  const sp = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3124', SPAWN_PROTECT_MS: '1500', TIME_UNIT_MS: '600000' }, stdio: 'ignore' });
   for (let i = 0; i < 40; i++) { try { await new Promise((res, rej) => http.get('http://localhost:3124/', res).on('error', rej)); break; } catch { await sleep(150); } }
   const lia = new Client('Lia', { t: 'create' }, 3124);
   await lia.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Lia)');
@@ -469,27 +488,31 @@ async function main() {
   const maxMe = () => max.lastSnap.ps.find((p) => p.i === mw.id);
   const maxInv = () => [...max.events].reverse().find((m) => m.t === 'inv');
   ok(mw && mw.loot.length > 100 && mw.attach.grip, `loot is spread over the map (${mw?.loot.length} items)`);
-  // walk to the closest attachment with a clear straight path (a body-wide lane, not just a line)
-  const mx0 = maxMe();
-  const clear = (it) => {
-    const L = Math.hypot(it.x - mx0.x, it.z - mx0.z), dx = (it.x - mx0.x) / L, dz = (it.z - mx0.z) / L;
-    return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, mx0.x - dz * o, mx0.z + dx * o, dx, dz, L, mw.arena.half) >= L);
+  // walk to the nearest item of some kinds (trying the next one if the way is blocked) and pick it up
+  const fetchLoot = async (kinds) => {
+    const from = maxMe(), gone = new Set(max.events.filter((m) => m.t === 'lootDel').map((m) => m.id));
+    // items with a clear straight path first (many lie in the open), then the rest; nearest first in each
+    const lane = (it) => {
+      const L = Math.hypot(it.x - from.x, it.z - from.z), dx = (it.x - from.x) / L, dz = (it.z - from.z) / L;
+      return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, from.x - dz * o, from.z + dx * o, dx, dz, L, mw.arena.half) >= L);
+    };
+    const near = mw.loot.filter((i) => kinds.includes(i.k) && !gone.has(i.id))
+      .map((i) => [lane(i) ? 0 : 1000, i]).sort((a, b) => a[0] + Math.hypot(a[1].x - from.x, a[1].z - from.z) - b[0] - Math.hypot(b[1].x - from.x, b[1].z - from.z))
+      .map(([, i]) => i).slice(0, 12);
+    for (const it of near) {
+      if (!(await walkTo(max, maxMe, it.x, it.z, 1.5, 12000))) continue;
+      max.send({ t: 'pickup', id: it.id });
+      if (await max.waitFor((m) => m.t === 'lootDel' && m.id === it.id, 1500, '', true)) { await sleep(150); return it; }
+    }
+    console.log('  ✗ could not reach any ' + kinds); failed++;
+    return null;
   };
-  const target = mw.loot.filter((it) => mw.attach[it.k] && clear(it))
-    .sort((a, b) => Math.hypot(a.x - mx0.x, a.z - mx0.z) - Math.hypot(b.x - mx0.x, b.z - mx0.z))[0];
+  const mx0 = maxMe();
   const far = mw.loot.find((it) => Math.hypot(it.x - mx0.x, it.z - mx0.z) > 20);
   max.send({ t: 'pickup', id: far.id });
   await sleep(300);
-  ok(!max.events.some((m) => m.t === 'lootDel' && m.id === far.id), 'an item out of reach can\'t be picked up');
-  for (let i = 0; i < 400 && target; i++) {
-    const p = maxMe(), L = Math.hypot(target.x - p.x, target.z - p.z);
-    if (L < 1.5) break;
-    const step = Math.min(0.6, L);
-    max.send({ t: 'state', x: p.x + (target.x - p.x) / L * step, y: 0, z: p.z + (target.z - p.z) / L * step, yaw: 0, pitch: 0 });
-    await sleep(60);
-  }
-  max.send({ t: 'pickup', id: target?.id });
-  const got = await max.waitFor((m) => m.t === 'lootDel' && m.id === target?.id, 2000, 'attachment picked up');
+  ok(!max.events.some((m) => m.t === 'lootDel' && m.id === far.id), 'an item out of reach cannot be picked up');
+  const target = await fetchLoot(Object.keys(mw.attach)), got = !!target;
   const part = target && mw.attach[target.k].part;
   await sleep(150);
   ok(got && maxInv().att[0][part] === target.k, `walked ${target ? Math.round(Math.hypot(target.x - mx0.x, target.z - mx0.z)) : '?'} m and picked up a ${mw.attach[target?.k]?.name}: it goes straight onto the gun in hand`);
@@ -503,27 +526,6 @@ async function main() {
   ok(dropped && maxInv().slots[0] === null && maxInv().bag.includes(target?.k), 'dropping the gun leaves it on the ground; its attachment goes to the backpack');
   max.send({ t: 'pickup', id: dropped?.items.find((it) => it.k === 'pistol').id }); await sleep(250);
   ok(maxInv().slots.includes('pistol') && maxInv().ammo[maxInv().slots.indexOf('pistol')] === 12, 'picking the gun back up, with a full magazine');
-  // walk to the closest item of some kinds with a clear lane, and pick it up
-  const fetchLoot = async (kinds) => {
-    const from = maxMe(), gone = new Set(max.events.filter((m) => m.t === 'lootDel').map((m) => m.id));
-    const lane = (it) => {
-      const L = Math.hypot(it.x - from.x, it.z - from.z), dx = (it.x - from.x) / L, dz = (it.z - from.z) / L;
-      return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, from.x - dz * o, from.z + dx * o, dx, dz, L, mw.arena.half) >= L);
-    };
-    const it = mw.loot.filter((i) => kinds.includes(i.k) && !gone.has(i.id) && lane(i))
-      .sort((a, b) => Math.hypot(a.x - from.x, a.z - from.z) - Math.hypot(b.x - from.x, b.z - from.z))[0];
-    for (let i = 0; i < 600 && it; i++) {
-      const p = maxMe(), L = Math.hypot(it.x - p.x, it.z - p.z);
-      if (L < 1.5) break;
-      const step = Math.min(0.6, L);
-      max.send({ t: 'state', x: p.x + (it.x - p.x) / L * step, y: 0, z: p.z + (it.z - p.z) / L * step, yaw: 0, pitch: 0 });
-      await sleep(60);
-    }
-    max.send({ t: 'pickup', id: it?.id });
-    await max.waitFor((m) => m.t === 'lootDel' && m.id === it?.id, 2000, 'picked up ' + kinds);
-    await sleep(150);
-    return it;
-  };
   const wear = await fetchLoot(['kevlar', 'helmet']);
   ok(wear && (wear.k === 'kevlar' ? maxInv().armor === 100 : maxInv().helm === 100), `a ${wear?.k === 'kevlar' ? 'vest' : 'helmet'} gives 100 armor points`);
   const boostItem = await fetchLoot(['drink', 'pills']);
@@ -541,17 +543,9 @@ async function main() {
   const byDist = [...mw.cars].sort((a, b) => Math.hypot(a.x - c0.x, a.z - c0.z) - Math.hypot(b.x - c0.x, b.z - c0.z));
   max.send({ t: 'car', id: byDist[byDist.length - 1].i }); await sleep(300);
   ok(!lastSeat(), 'a car far away can\'t be entered');
-  const lane2 = (from, to) => {
-    const L = Math.hypot(to.x - from.x, to.z - from.z), dx = (to.x - from.x) / L, dz = (to.z - from.z) / L;
-    return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, from.x - dz * o, from.z + dx * o, dx, dz, Math.max(0, L - 2), mw.arena.half) >= L - 2);
-  };
-  const tcar = byDist.find((c) => lane2(c0, c));
-  for (let i = 0; i < 600 && tcar; i++) {
-    const p = maxMe(), L = Math.hypot(tcar.x - p.x, tcar.z - p.z);
-    if (L < 3) break;
-    max.send({ t: 'state', x: p.x + (tcar.x - p.x) / L * 0.6, y: 0, z: p.z + (tcar.z - p.z) / L * 0.6, yaw: 0, pitch: 0 });
-    await sleep(60);
-  }
+  // walk to the nearest car, trying the next one if the way is blocked
+  let tcar = null;
+  for (const c of byDist.slice(0, 6)) if (await walkTo(max, maxMe, c.x, c.z, 3)) { tcar = c; break; }
   max.send({ t: 'car', id: tcar?.i });
   const seated = await max.waitFor((m) => m.t === 'seat' && m.car === tcar?.i, 2000, 'got in the car');
   ok(seated && seated.seat === 0, 'walked up to a car and got in the driver\'s seat');
@@ -584,6 +578,19 @@ async function main() {
   const parked = snapCar(tcar.i);
   ok(out && Math.hypot(out.x - parked.x, out.z - parked.z) > 1.5 && !mw.boxes.some((b) => Math.abs(out.x - b.x) < b.w / 2 && Math.abs(out.z - b.z) < b.d / 2),
     'getting out puts you beside the car, not inside a wall');
+
+  // --- throwables: pick up a grenade, drop it at your own feet ---
+  const nade = await fetchLoot(['frag']);
+  ok(nade && maxInv().throws.frag === 1, 'picked up a grenade');
+  const fm = maxMe();
+  max.send({ t: 'state', x: fm.x, y: 0, z: fm.z, yaw: fm.w, pitch: -1.5 }); await sleep(80);
+  max.send({ t: 'throw', k: 'frag', dir: [0, -1, 0] });
+  const flying = await max.waitFor((m) => m.t === 'snap' && m.nades && m.nades.length, 1500, 'grenade in flight');
+  ok(flying && maxInv().throws.frag === 0, 'throwing it uses it up, and it flies (in the snapshots)');
+  const boom = await nia.waitFor((m) => m.t === 'boom' && m.k === 'frag', 4000, 'grenade goes off');
+  ok(boom && Math.hypot(boom.x - fm.x, boom.z - fm.z) < 1.5, 'it goes off after the fuse, where it landed, and everyone sees it');
+  const burnt = await max.waitFor((m) => m.t === 'hurt' && m.by === 'Max', 1000, 'blast hurts');
+  ok(!!burnt, `standing on your own grenade hurts (${burnt?.dmg} damage after armor)`);
   max.close(); nia.close(); sp.kill();
 
   // --- battle royale (server side): own map, zone in snapshots, last one standing ---

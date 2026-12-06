@@ -319,3 +319,7 @@ body.playing .overlay { cursor: default; }
 /* driving: no crosshair, the prompt sits low so it doesn't cover the car */
 #hud.driving #crosshair { display: none; }
 #hud.driving #pickupTip { top: auto; bottom: 96px; }
+.inviteNet { display: block; width: 100%; margin-top: 6px; padding: 5px 8px; font: 12px inherit; font-family: inherit; color: #e8edf2;
+  background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }
+.inviteNet.hidden { display: none; }
+.inviteNet option { background: #1a2028; }

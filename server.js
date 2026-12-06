@@ -82,7 +82,7 @@ const ATTACH = {
 // what lies on the ground in battle royale, and how often (weights)
 const LOOT_WEIGHTS = {
   smg: 10, shotgun: 8, rifle: 9, lmg: 3, sniper: 3, deagle: 6,
-  ammo: 14, kevlar: 7, helmet: 6, medkit: 9, drink: 10, pills: 6, grip: 6, scope2: 6, scope4: 3, extmag: 5,
+  ammo: 14, kevlar: 7, helmet: 6, medkit: 9, drink: 10, pills: 6, frag: 6, smoke: 5, grip: 6, scope2: 6, scope4: 3, extmag: 5,
 };
 const PICKUP_RANGE = 2.6; // m from the player's feet
 const BAG_SLOTS = 8;      // spare attachments you can carry
@@ -104,6 +104,15 @@ function seatAt(car, seat) {
   return [car.x + lx * c + lz * s, car.z - lx * s + lz * c];
 }
 const noHeals = () => ({ medkit: 0, drink: 0, pills: 0 });
+// throwables: thrown in an arc, bounce off walls and the ground, go off after the fuse
+//   frag: damage falls off to 0 at radius, walls in between block it; smoke: a cloud that blocks sight for `lasts` ms
+const THROWS = {
+  frag:  { name: 'Grenade', icon: '💣', max: 3, fuse: 2600, dmg: 120, radius: 7 },
+  smoke: { name: 'Smoke',   icon: '☁', max: 3, fuse: 1800, radius: 6, lasts: 16000 },
+};
+const THROW_SPEED = 17, THROW_GRAVITY = 18;
+const START_THROWS = Number(process.env.START_THROWS) || 0; // env override is for quick testing: each player spawns with this many of each
+const noThrows = () => ({ frag: START_THROWS, smoke: START_THROWS });
 const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
 const MAX_PEN_WALLS = 2;
 
@@ -335,7 +344,7 @@ function makePlayer(room, name, color, ws, isBot) {
     kills: 0, deaths: 0,
     lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0, protectedUntil: 0,
     ammo: [0, 0], reserve: [0, 0], reloadUntil: 0, // server-side magazine + spare rounds per slot
-    att: [{}, {}], bag: [], heals: noHeals(), boost: 0, helmetHp: 0, lastHealAt: 0, car: null, seat: -1, // battle royale: attachments per gun slot, spare attachments, heal items, boost, helmet points
+    att: [{}, {}], bag: [], heals: noHeals(), throws: noThrows(), lastThrowAt: 0, boost: 0, helmetHp: 0, lastHealAt: 0, car: null, seat: -1, // battle royale: attachments per gun slot, spare attachments, heal items, boost, helmet points
     money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
     armor: 0, helmet: false, ammoRefills: 0,
     stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
@@ -382,7 +391,7 @@ function respawn(pl) {
   pl.cur = 0;
   leaveCar(pl, false);
   pl.armor = 0; pl.helmet = false; pl.helmetHp = 0;
-  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals(); pl.boost = 0;
+  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals(); pl.throws = noThrows(); pl.boost = 0;
   pl.protectedUntil = now() + SPAWN_PROTECT_MS;
   if (pl.isBot && isBr(pl.room)) pl.slots = [BR_BOT_GUNS[Math.floor(Math.random() * BR_BOT_GUNS.length)], 'pistol'];
   else if (pl.isBot) botBuy(pl);
@@ -427,7 +436,7 @@ function handleReload(pl) {
 const sendAmmo = (pl) => pl.ws && send(pl.ws, { t: 'ammo', slot: pl.cur, mag: pl.ammo[pl.cur], reserve: pl.reserve[pl.cur] });
 function sendInv(pl) {
   if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills,
-    att: pl.att, bag: pl.bag, heals: pl.heals, boost: Math.round(pl.boost), helm: Math.round(pl.helmetHp), ammo: pl.ammo, reserve: pl.reserve });
+    att: pl.att, bag: pl.bag, heals: pl.heals, throws: pl.throws, boost: Math.round(pl.boost), helm: Math.round(pl.helmetHp), ammo: pl.ammo, reserve: pl.reserve });
 }
 
 /* ------------------------------------------------------------------- loot */
@@ -470,7 +479,8 @@ function dropAll(pl) {
   for (let i = 0; i < 2; i++) if (pl.slots[i] && pl.slots[i] !== 'pistol') { kinds.push(pl.slots[i], ...Object.values(pl.att[i])); }
   kinds.push(...pl.bag);
   for (const k in pl.heals) kinds.push(...Array(pl.heals[k]).fill(k));
-  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals();
+  for (const k in pl.throws) kinds.push(...Array(pl.throws[k]).fill(k));
+  pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals(); pl.throws = noThrows();
   dropAt(pl, kinds);
 }
 // a scope is no use on a gun with its own (the sniper)
@@ -499,6 +509,9 @@ function giveItem(pl, k) {
   } else if (HEALS[k]) {
     if (pl.heals[k] >= HEALS[k].max) return false;
     pl.heals[k]++;
+  } else if (THROWS[k]) {
+    if (pl.throws[k] >= THROWS[k].max) return false;
+    pl.throws[k]++;
   } else if (k === 'ammo') {
     pl.ammoRefills++; // client refills its spare rounds when this counter changes
     for (let i = 0; i < 2; i++) if (pl.slots[i]) pl.reserve[i] = WEAPONS[pl.slots[i]].reserve;
@@ -516,7 +529,7 @@ function handlePickup(pl, id) {
   if (!pl || !pl.alive || !room.loot) return;
   const item = room.loot.get(Number(id));
   if (!item || Math.hypot(item.x - pl.x, item.z - pl.z) > PICKUP_RANGE) return;
-  if (!giveItem(pl, item.k)) return send(pl.ws, { t: 'buyfail', why: HEALS[item.k] ? HEALS[item.k].name + ' full' : item.k === 'kevlar' || item.k === 'helmet' ? 'Already wearing one' : 'Can\'t carry that' });
+  if (!giveItem(pl, item.k)) return send(pl.ws, { t: 'buyfail', why: HEALS[item.k] || THROWS[item.k] ? (HEALS[item.k] || THROWS[item.k]).name + ' full' : item.k === 'kevlar' || item.k === 'helmet' ? 'Already wearing one' : 'Can\'t carry that' });
   room.loot.delete(item.id);
   broadcast(room, { t: 'lootDel', id: item.id });
   sendInv(pl);
@@ -555,6 +568,9 @@ function handleDrop(pl, m) {
     dropAt(pl, [k, ...spill]);
   } else if (Number.isInteger(m.bag) && pl.bag[m.bag]) {
     dropAt(pl, pl.bag.splice(m.bag, 1));
+  } else if (Object.hasOwn(THROWS, m.throw) && pl.throws[m.throw] > 0) {
+    pl.throws[m.throw]--;
+    dropAt(pl, [m.throw]);
   } else if (Object.hasOwn(HEALS, m.heal) && pl.heals[m.heal] > 0) {
     pl.heals[m.heal]--;
     dropAt(pl, [m.heal]);
@@ -651,6 +667,83 @@ function updateCars(room, t) {
   }
 }
 
+/* ------------------------------------------------------------- throwables */
+let nextNadeId = 1;
+function handleThrow(pl, m) {
+  const t = now(), k = m.k;
+  if (!pl || !pl.alive || pl.room.matchEnded || !Object.hasOwn(THROWS, k) || pl.throws[k] <= 0 || pl.seat === 0 || t - pl.lastThrowAt < 800) return;
+  const d = Array.isArray(m.dir) ? m.dir.map(Number) : [];
+  const L = Math.hypot(d[0], d[1], d[2]);
+  if (!(L > 1e-6)) return;
+  const [dx, dy, dz] = d.map((v) => v / L);
+  // same aim check as shots: thrown roughly where you're looking (a little upward lob allowed)
+  const cp = Math.cos(pl.pitch);
+  const vx = -Math.sin(pl.yaw) * cp, vy = Math.sin(pl.pitch), vz = -Math.cos(pl.yaw) * cp;
+  if (Math.acos(clamp(dx * vx + dy * vy + dz * vz, -1, 1)) > AIM_TOLERANCE) return;
+  pl.lastThrowAt = t;
+  pl.throws[k]--;
+  pl.protectedUntil = 0;
+  const eye = pl.y + STANCES[pl.stance].eye;
+  pl.room.nades.push({ id: nextNadeId++, k, owner: pl.id, x: pl.x + dx * 0.4, y: eye, z: pl.z + dz * 0.4,
+    vx: dx * THROW_SPEED, vy: dy * THROW_SPEED, vz: dz * THROW_SPEED, at: t + THROWS[k].fuse });
+  sendInv(pl);
+}
+// flight: small steps with gravity; bounce off box sides and tops, the outer walls and the ground, losing speed each bounce
+function updateNades(room, t, dt) {
+  const map = room.map, N = 4, h = dt / N;
+  for (const n of room.nades) {
+    for (let i = 0; i < N; i++) {
+      n.vy -= THROW_GRAVITY * h;
+      const ox = n.x, oy = n.y, oz = n.z;
+      n.x += n.vx * h; n.y += n.vy * h; n.z += n.vz * h;
+      for (const b of map.boxes) {
+        const bh = b.h || map.wallH;
+        if (Math.abs(n.x - b.x) > b.w / 2 || Math.abs(n.z - b.z) > b.d / 2 || n.y > bh) continue;
+        if (oy > bh) { n.y = bh; n.vy = -n.vy * 0.35; n.vx *= 0.6; n.vz *= 0.6; }      // landed on top
+        else if (Math.abs(ox - b.x) > b.w / 2) { n.x = ox; n.vx = -n.vx * 0.45; }    // hit a side facing x
+        else { n.z = oz; n.vz = -n.vz * 0.45; }                                      // hit a side facing z
+      }
+      const lim = map.half - 0.2;
+      if (Math.abs(n.x) > lim) { n.x = Math.sign(n.x) * lim; n.vx = -n.vx * 0.45; }
+      if (Math.abs(n.z) > lim) { n.z = Math.sign(n.z) * lim; n.vz = -n.vz * 0.45; }
+      if (n.y < 0.08) { n.y = 0.08; n.vy = Math.abs(n.vy) < 1.5 ? 0 : -n.vy * 0.35; n.vx *= 0.6; n.vz *= 0.6; }
+    }
+  }
+  const due = room.nades.filter((n) => t >= n.at);
+  if (!due.length) return;
+  room.nades = room.nades.filter((n) => t < n.at);
+  for (const n of due) explode(room, n, t);
+}
+function explode(room, n, t) {
+  const spec = THROWS[n.k];
+  broadcast(room, { t: 'boom', id: n.id, k: n.k, x: r2(n.x), y: r2(n.y), z: r2(n.z), lasts: spec.lasts });
+  if (n.k === 'smoke') return room.smokes.push({ x: n.x, z: n.z, r: spec.radius, until: t + spec.lasts });
+  const owner = room.players.get(n.owner) || null;
+  for (const p of room.players.values()) {
+    if (!p.alive || p.protectedUntil > t) continue;
+    if (owner && p !== owner && !room.settings.ff && !foes(owner, p)) continue; // teammates are safe unless friendly fire is on
+    const dx = p.x - n.x, dz = p.z - n.z, dy = p.y + 1 - n.y, d = Math.hypot(dx, dy, dz);
+    if (d >= spec.radius) continue;
+    const flat = Math.hypot(dx, dz);
+    if (flat > 0.3 && rayBoxes2D(room.map, n.x, n.z, dx / flat, dz / flat, flat) < flat - 0.3) continue; // a wall in between
+    const hp = applyDamage(p, spec.dmg * (1 - d / spec.radius), 'chest', { armorPen: 0.6 });
+    if (hp <= 0) continue;
+    p.hp -= hp; p.lastHurtAt = t;
+    if (p.ws) send(p.ws, { t: 'hurt', dmg: hp, hp: Math.max(0, Math.round(p.hp)), armor: Math.round(p.armor), helmet: p.helmet, helm: Math.round(p.helmetHp), by: owner ? owner.name : 'a grenade', from: [r2(n.x), r2(n.z)] });
+    if (owner && owner !== p && owner.ws) send(owner.ws, { t: 'hitc', part: 'chest' });
+    if (p.hp <= 0) kill(p, owner && owner !== p ? owner : null, false, p === owner ? 'their own grenade' : 'a grenade');
+  }
+}
+// does the line from a to b pass through a smoke cloud? (bots can't see through smoke)
+function smokeBetween(room, ax, az, bx, bz) {
+  if (!room.smokes || !room.smokes.length) return false;
+  const dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz || 1;
+  return room.smokes.some((sm) => {
+    const u = clamp(((sm.x - ax) * dx + (sm.z - az) * dz) / L2, 0, 1);
+    return Math.hypot(ax + dx * u - sm.x, az + dz * u - sm.z) < sm.r * 0.8;
+  });
+}
+
 function handleBuy(pl, w) {
   if (!pl || !pl.alive || isBr(pl.room)) return; // battle royale: loot, no shop
   const gear = GEAR[w], wp = WEAPONS[w];
@@ -692,6 +785,7 @@ function startMatch(room) {
   room.phase = 'playing';
   room.map = isBr(room) ? BR_MAP : MAPS[st.map];
   room.endsAt = st.time && !isBr(room) ? now() + st.time * TIME_UNIT_MS : 0;
+  room.nades = []; room.smokes = [];
   if (isBr(room)) { startZone(room); spawnLoot(room); spawnCars(room); } else { room.loot = null; room.cars = null; }
   room.matchEnded = false;
   room.teamKills = [0, 0];
@@ -1036,7 +1130,7 @@ function hasLOS(from, to) {
   const dist = Math.hypot(dx, dz);
   if (dist < 0.001) return true;
   const t = rayBoxes2D(from.room.map, from.x, from.z, dx / dist, dz / dist, dist);
-  return t >= dist - 0.05;
+  return t >= dist - 0.05 && !smokeBetween(from.room, from.x, from.z, to.x, to.z);
 }
 
 
@@ -1274,7 +1368,10 @@ const server = http.createServer((req, res) => {
 
     if (pathname === '/api/invite') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-      return res.end(JSON.stringify({ url: tunnelUrl || (lanIps()[0] ? `http://${lanIps()[0]}:${PORT}` : ''), online: !!tunnelUrl }));
+      // every network this PC is on; the one the browser used comes first when it's one of them
+      const host = String(req.headers.host || '').split(':')[0];
+      const lan = lanAddrs().map((a) => ({ name: a.name, url: `http://${a.ip}:${PORT}`, ip: a.ip })).sort((a, b) => (b.ip === host) - (a.ip === host));
+      return res.end(JSON.stringify({ url: tunnelUrl || (lan[0] ? lan[0].url : ''), online: !!tunnelUrl, lan }));
     }
 
     if (pathname === '/api/rooms') { // public rooms for the menu's room browser
@@ -1338,7 +1435,8 @@ function sendWelcome(p) {
     spectate: !p.alive,
     loot: room.loot ? [...room.loot.values()] : undefined,
     cars: room.cars ? carsPayload(room) : undefined, car: room.cars ? CAR : undefined,
-    attach: ATTACH, heals: HEALS, boostRate: BOOST_RATE, bagSlots: BAG_SLOTS, pickupRange: PICKUP_RANGE,
+    smokes: room.smokes ? room.smokes.map((sm) => ({ x: sm.x, z: sm.z, left: sm.until - now() })) : undefined,
+    attach: ATTACH, heals: HEALS, throws: THROWS, boostRate: BOOST_RATE, bagSlots: BAG_SLOTS, pickupRange: PICKUP_RANGE,
     team: p.team,
     weapons: WEAPONS,
     gear: GEAR,
@@ -1529,6 +1627,9 @@ wss.on('connection', (ws) => {
       case 'drop':
         handleDrop(pl, m);
         break;
+      case 'throw':
+        handleThrow(pl, m);
+        break;
       case 'car': // get in (id) or out (no id)
         if (pl && pl.car) leaveCar(pl, true);
         else if (pl) enterCar(pl, Number(m.id));
@@ -1612,15 +1713,22 @@ function tickRoom(room, t, dt) {
   }
   updateBots(room, t, dt);
   if (room.cars) updateCars(room, t);
-  broadcast(room, { t: 'snap', ps: snapshotPlayers(room), zone: br ? zoneInfo(room) : undefined, cars: room.cars ? carsPayload(room) : undefined });
+  if (room.nades && room.nades.length) updateNades(room, t, dt);
+  if (room.smokes && room.smokes.length) room.smokes = room.smokes.filter((sm) => sm.until > t);
+  broadcast(room, { t: 'snap', ps: snapshotPlayers(room), zone: br ? zoneInfo(room) : undefined, cars: room.cars ? carsPayload(room) : undefined,
+    nades: room.nades && room.nades.length ? room.nades.map((n) => ({ i: n.id, k: n.k, x: r2(n.x), y: r2(n.y), z: r2(n.z) })) : undefined });
 }
 
-function lanIps() {
+// this PC's home-network addresses, Wi-Fi first (where friends' phones and laptops usually are);
+// virtual adapters (VMs, WSL, Docker) are left out because nobody else can reach them
+function lanAddrs() {
   const out = [];
-  for (const list of Object.values(require('os').networkInterfaces())) {
-    for (const n of list || []) if (n.family === 'IPv4' && !n.internal) out.push(n.address);
+  for (const [name, list] of Object.entries(require('os').networkInterfaces())) {
+    if (/vEthernet|VirtualBox|VMware|WSL|Docker|Hyper-V|Loopback|Bluetooth|vboxnet|utun|tailscale/i.test(name)) continue;
+    for (const n of list || []) if (n.family === 'IPv4' && !n.internal) out.push({ name, ip: n.address });
   }
-  return out;
+  const wifi = (a) => (/wi-?fi|wlan|wireless|^en0$/i.test(a.name) ? 0 : 1);
+  return out.sort((a, b) => wifi(a) - wifi(b));
 }
 
 /* ------------------------------------------------------------ invite link */
@@ -1658,7 +1766,7 @@ server.listen(PORT, () => {
   console.log('');
   console.log('  ARENA FPS server running');
   console.log('  Local:   http://localhost:' + PORT);
-  for (const ip of lanIps()) console.log('  Network: http://' + ip + ':' + PORT + '   <- share this with friends on your Wi-Fi');
+  for (const a of lanAddrs()) console.log('  Network: http://' + a.ip + ':' + PORT + '   <- friends on your ' + a.name + ' network');
   console.log('');
   if (process.argv.includes('--online')) startTunnel();
 });

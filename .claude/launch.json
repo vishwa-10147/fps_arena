@@ -1,6 +1,7 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "arena-fps", "runtimeExecutable": "node", "runtimeArgs": ["server.js"], "port": 3000 }
+    { "name": "arena-fps", "runtimeExecutable": "node", "runtimeArgs": ["E:/vishwa47/v47Studio/fps_arena/server.js"], "port": 3000 },
+    { "name": "arena-fps-check", "runtimeExecutable": "node", "runtimeArgs": ["-e", "process.env.PORT = '3050'; process.env.START_THROWS = '3'; require('E:/vishwa47/v47Studio/fps_arena/server.js')"], "port": 3050 }
   ]
 }
