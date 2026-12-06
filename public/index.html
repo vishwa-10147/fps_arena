@@ -53,7 +53,8 @@
 
   <div id="banner"></div>
   <div id="matchTimer" class="hidden"></div>
-  <div id="brBar" class="hidden"><span id="brAlive"></span><span id="brZone"></span></div>
+  <div id="brBar" class="hidden"><span id="brAlive"></span><span id="brZone"></span><span id="brMeds"></span></div>
+  <div id="pickupTip" class="hidden"></div>
   <div id="zoneWarn" class="hidden">OUTSIDE THE ZONE — get inside the blue wall</div>
   <canvas id="minimap" class="hidden" width="180" height="180" aria-label="Minimap"></canvas>
   <div id="protectTag">SPAWN PROTECTION — ends when you shoot</div>
@@ -134,6 +135,18 @@
     <p class="dim">Money: <b id="buyMoney">$0</b> &nbsp;·&nbsp; you carry two guns; buying when full replaces the gun in your hand</p>
     <div id="buyList"></div>
     <button id="buyClose">Close (B)</button>
+  </div>
+</div>
+
+<div id="bag" class="overlay hidden">
+  <div class="panel bagPanel">
+    <h2>BAG</h2>
+    <div class="bagCols">
+      <section><h3>IN REACH</h3><div id="bagNear"></div></section>
+      <section><h3>GUNS</h3><div id="bagGuns"></div></section>
+      <section><h3>BACKPACK <span id="bagCount" class="dim"></span></h3><div id="bagPack"></div></section>
+    </div>
+    <button id="bagClose">Close (Tab)</button>
   </div>
 </div>
 
