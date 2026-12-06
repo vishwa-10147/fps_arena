@@ -179,7 +179,10 @@ let armor = 0, helmet = false;
 let GEAR = {};
 let buyOpen = false;
 // battle royale: attachments per gun, spare items, med kits (server's inv); table from the welcome
-let ATTACH = {}, att = [{}, {}], bag = [], meds = 0, bagOpen = false;
+let ATTACH = {}, att = [{}, {}], bag = [], bagOpen = false;
+// heal items you carry, the boost bar (heals as it drains; the server sends it on change, it drains here in between), helmet points
+let HEALS = {}, heals = {}, boost = 0, boostAt = 0, BOOST_RATE = 2, helm = 0;
+const boostNow = () => Math.max(0, boost - BOOST_RATE * (performance.now() - boostAt) / 1000);
 const menuOpen = () => buyOpen || bagOpen;
 // magazine size with an extended mag; zoom with a scope; a 4x scope gets the full scope overlay
 const magOf = (i) => { const W = WEAPONS[slots[i]]; return W ? Math.round(W.mag * (att[i].mag ? ATTACH[att[i].mag].mag : 1)) : 0; };
@@ -1013,7 +1016,7 @@ function applyInv(m) {
     banner('AMMO REFILLED', 900);
   }
   if (m.ammo) { ammoBySlot = [...m.ammo]; reserveBySlot = [...m.reserve]; } // the server's count is the one that counts
-  if (m.att) { att = m.att; bag = m.bag; meds = m.meds; }
+  if (m.att) { att = m.att; bag = m.bag; heals = m.heals; boost = m.boost; boostAt = performance.now(); helm = m.helm || 0; }
   const changedGun = m.slots[m.cur] !== slots[cur] || m.cur !== cur;
   slots = m.slots; cur = m.cur; money = m.money;
   if (m.armor !== undefined) { armor = m.armor; helmet = m.helmet; updateHealthUI(); }
@@ -1194,9 +1197,9 @@ function updateHealthUI() {
     ? 'linear-gradient(90deg,#58e07c,#2fbf5f)'
     : hp > 25 ? 'linear-gradient(90deg,#ffc75a,#f0a028)' : 'linear-gradient(90deg,#ff6b5a,#e0342f)';
   ui.healthNum.textContent = Math.max(0, Math.round(hp));
-  $('armorWrap').classList.toggle('hidden', armor <= 0);
+  $('armorWrap').classList.toggle('hidden', armor <= 0 && helm <= 0);
   $('armorBar').style.width = clamp(armor, 0, 100) + '%';
-  $('armorNum').textContent = (helmet ? '⛑ ' : '') + Math.round(armor);
+  $('armorNum').textContent = matchMode === 'br' ? Math.round(armor) + (helm > 0 ? ' · ⛑ ' + Math.round(helm) : '') : (helmet ? '⛑ ' : '') + Math.round(armor);
 }
 function updateWeaponUI() {
   const W = wp(), a = ammoBySlot[cur];
@@ -1206,7 +1209,7 @@ function updateWeaponUI() {
   $('money').textContent = '$' + money;
   $('slots').innerHTML = slots.map((w, i) =>
     `<div class="slot ${i === cur ? 'on' : ''} ${w ? '' : 'empty'}"><b>${i + 1}</b> ${w ? WEAPONS[w].name : 'empty'}${Object.keys(att[i]).length ? ' <i>+' + Object.keys(att[i]).length + '</i>' : ''}</div>`).join('');
-  if (matchMode === 'br') $('brMeds').textContent = '✚ ' + meds + (meds ? ' · ' + keyName(S.binds.heal) : '');
+  if (matchMode === 'br') $('brMeds').textContent = Object.keys(HEALS).map((k) => HEALS[k].icon + ' ' + (heals[k] || 0)).join('  ') + ' · ' + keyName(S.binds.heal);
 }
 // red arc around the crosshair pointing toward whoever hit you
 let hurtDirTimer = null;
@@ -1324,7 +1327,7 @@ function onMessage(m) {
       ui.lobby.classList.add('hidden');
       WEAPONS = m.weapons; GEAR = m.gear || {}; STANCES = m.stances || STANCES;
       armor = 0; helmet = false; refills = 0;
-      ATTACH = m.attach || {}; PICKUP_RANGE = m.pickupRange || 2.6; BAG_SLOTS = m.bagSlots || 8; att = [{}, {}]; bag = []; meds = 0;
+      ATTACH = m.attach || {}; PICKUP_RANGE = m.pickupRange || 2.6; BAG_SLOTS = m.bagSlots || 8; HEALS = m.heals || {}; BOOST_RATE = m.boostRate || 2; att = [{}, {}]; bag = []; heals = {}; boost = 0; helm = 0;
       resetLoot(m.loot);
       buildWorld(m);
       const me = m.players.find((p) => p.i === myId);
@@ -1399,7 +1402,7 @@ function onMessage(m) {
 
     case 'hurt': {
       hp = m.hp;
-      if (m.armor !== undefined) { armor = m.armor; helmet = m.helmet; }
+      if (m.armor !== undefined) { armor = m.armor; helmet = m.helmet; helm = m.helm || 0; }
       updateHealthUI();
       if (m.from) showHurtDir(m.from);
       sfxHurt();
@@ -1667,9 +1670,9 @@ const LOOT_DRAW = 70; // further than this isn't drawn
 const LOOT_LOOK = (() => {
   const mat = (c) => new THREE.MeshLambertMaterial({ color: c, emissive: c, emissiveIntensity: 0.4 });
   const gun = new THREE.BoxGeometry(0.95, 0.16, 0.24), small = new THREE.BoxGeometry(0.34, 0.22, 0.34), box = new THREE.BoxGeometry(0.5, 0.3, 0.4);
-  return { gun: [gun, mat(0xe07b2a)], attach: [small, mat(0x4fd1c5)], medkit: [box, mat(0xf2f4f6)], ammo: [small, mat(0xd9b12f)], kevlar: [box, mat(0x3b74c9)], helmet: [small, mat(0x3b74c9)] };
+  return { gun: [gun, mat(0xe07b2a)], attach: [small, mat(0x4fd1c5)], medkit: [box, mat(0xf2f4f6)], drink: [small, mat(0x5fd35a)], pills: [small, mat(0xff8a8a)], ammo: [small, mat(0xd9b12f)], kevlar: [box, mat(0x3b74c9)], helmet: [small, mat(0x3b74c9)] };
 })();
-const lootName = (k) => (WEAPONS[k] || ATTACH[k] || { medkit: { name: 'Med kit' }, ammo: { name: 'Ammo box' }, kevlar: { name: 'Body armor' }, helmet: { name: 'Helmet + armor' } }[k] || { name: k }).name;
+const lootName = (k) => (WEAPONS[k] || ATTACH[k] || HEALS[k] || { ammo: { name: 'Ammo box' }, kevlar: { name: 'Vest (+100 armor)' }, helmet: { name: 'Helmet (+100 head armor)' } }[k] || { name: k }).name;
 function addLootItem(it) {
   const [g, m] = LOOT_LOOK[WEAPONS[it.k] ? 'gun' : ATTACH[it.k] ? 'attach' : it.k] || LOOT_LOOK.ammo;
   const mesh = new THREE.Mesh(g, m);
@@ -1697,10 +1700,13 @@ function updateLoot(nowT) {
   const sig = near.map((it) => it.id).join();
   if (bagOpen && sig !== bagSig) renderBag();
 }
-function heal() {
-  if (meds <= 0) return banner('NO MED KITS', 900);
-  if (hp >= START_HP) return banner('HEALTH IS FULL', 900);
-  send({ t: 'heal' });
+// k = which item; none (the H key): what helps most right now
+function heal(k) {
+  const useful = (h) => heals[h] > 0 && (HEALS[h].hp ? hp < START_HP : boostNow() < 100);
+  if (!k) k = (hp < 75 ? ['medkit', 'pills', 'drink'] : ['drink', 'pills', 'medkit']).find(useful);
+  if (!k) return banner(Object.values(heals).some((n) => n > 0) ? 'HEALTH IS FULL' : 'NOTHING TO HEAL WITH', 900);
+  if (!useful(k)) return banner(HEALS[k].hp ? 'HEALTH IS FULL' : 'BOOST IS FULL', 900);
+  send({ t: 'heal', k });
   sfxReload();
 }
 
@@ -1734,9 +1740,10 @@ function renderBag() {
   }).join('');
   $('bagCount').textContent = bag.length + ' / ' + BAG_SLOTS;
   $('bagPack').innerHTML =
-    '<div class="bagRow"><span>Med kits ×' + meds + ' <span class="dim">(+50 HP)</span></span>' +
-      (meds ? btn('Use · ' + keyName(S.binds.heal), { a: 'heal' }, 'go') + btn('Drop', { a: 'dropmed' }) : '') + '</div>' +
-    '<div class="bagRow"><span>Armor ' + Math.round(armor) + (helmet ? ' + helmet' : '') + '</span></div>' +
+    Object.keys(HEALS).map((k) => '<div class="bagRow"><span>' + HEALS[k].icon + ' ' + HEALS[k].name + ' ×' + (heals[k] || 0) +
+      ' <span class="dim">(' + (HEALS[k].hp ? '+' + HEALS[k].hp + ' HP' : '+' + HEALS[k].boost + ' boost') + ')</span></span>' +
+      (heals[k] ? btn('Use', { a: 'heal', k }, 'go') + btn('Drop', { a: 'dropheal', k }) : '') + '</div>').join('') +
+    '<div class="bagRow"><span>Vest ' + Math.round(armor) + ' · Helmet ' + Math.round(helm) + '</span></div>' +
     bag.map((k, j) => '<div class="bagRow"><span>' + esc(ATTACH[k]?.name || k) + '</span>' +
       [0, 1].filter((i) => slots[i]).map((i) => btn('On gun ' + (i + 1), { a: 'equip', bag: j, slot: i }, 'go')).join('') +
       btn('Drop', { a: 'dropbag', bag: j }) + '</div>').join('');
@@ -1750,8 +1757,8 @@ $('bag').addEventListener('click', (e) => {
   else if (d.a === 'equip') send({ t: 'equip', bag: n(d.bag), slot: n(d.slot) });
   else if (d.a === 'dropgun') send({ t: 'drop', slot: n(d.slot) });
   else if (d.a === 'dropbag') send({ t: 'drop', bag: n(d.bag) });
-  else if (d.a === 'dropmed') send({ t: 'drop', meds: 1 });
-  else if (d.a === 'heal') heal();
+  else if (d.a === 'dropheal') send({ t: 'drop', heal: d.k });
+  else if (d.a === 'heal') heal(d.k);
 });
 
 // eliminated / joined late: a death card without the respawn countdown, and the overhead camera
@@ -1769,6 +1776,9 @@ function updateBrHud(nowT) {
   brHudAt = nowT;
   const z = zoneState, left = z.left - (nowT - zoneAt);
   $('brAlive').textContent = z.alive + ' ALIVE';
+  const b = boostNow();
+  $('boostTrack').classList.toggle('hidden', b <= 0);
+  $('boostBar').style.width = b + '%';
   $('brZone').textContent = z.st === 'final' ? 'FINAL ZONE' : z.st === 'shrink' ? 'ZONE SHRINKING ' + mmss(left) : 'ZONE SHRINKS IN ' + mmss(left);
   $('brZone').classList.toggle('shrink', z.st === 'shrink');
   const out = alive && Math.hypot(px - z.x, pz - z.z) > z.r;
@@ -1860,7 +1870,7 @@ const BIND_LABELS = {
   forward: 'Move forward', back: 'Move back', left: 'Move left', right: 'Move right', jump: 'Jump', sprint: 'Sprint',
   crouch: 'Crouch / slide', prone: 'Prone', leanL: 'Lean left', leanR: 'Lean right', reload: 'Reload',
   slot1: 'Primary gun', slot2: 'Secondary gun', buy: 'Buy menu', scores: 'Scoreboard / bag (battle royale)', chat: 'Chat', mute: 'Mute',
-  interact: 'Pick up (battle royale)', heal: 'Use med kit',
+  interact: 'Pick up (battle royale)', heal: 'Heal (best item for now)',
 };
 const getPath = (path) => path.split('.').reduce((o, k) => o[k], S);
 function setSetting(path, v) {
