@@ -41,7 +41,8 @@
     },
     "mac": {
       "category": "public.app-category.games",
-      "artifactName": "ArenaFPS-${version}-mac.${ext}"
+      "artifactName": "ArenaFPS-${version}-mac.${ext}",
+      "identity": "-"
     }
   }
 }
