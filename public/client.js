@@ -19,7 +19,7 @@ const SETTINGS_KEY = 'arenaFpsSettings';
 const DEFAULT_BINDS = {
   forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD', jump: 'Space', sprint: 'ShiftLeft',
   crouch: 'KeyC', prone: 'KeyZ', leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', slot1: 'Digit1', slot2: 'Digit2',
-  buy: 'KeyB', scores: 'Tab', chat: 'Enter', mute: 'KeyM',
+  buy: 'KeyB', scores: 'Tab', chat: 'Enter', mute: 'KeyM', interact: 'KeyF', heal: 'KeyH',
 };
 const DEFAULTS = {
   sens: 1, adsSens: 1, scopeSens: 1, invertY: false, crouchToggle: true, aimToggle: false,
@@ -34,7 +34,10 @@ const S = (() => {
   try { saved = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch {}
   const old = Number(localStorage.getItem('arenaFpsSens')); // before the settings menu existed
   if (old && saved.sens === undefined) saved.sens = old;
-  return { ...DEFAULTS, ...saved, binds: { ...DEFAULT_BINDS, ...saved.binds }, ch: { ...DEFAULTS.ch, ...saved.ch }, vol: { ...DEFAULTS.vol, ...saved.vol } };
+  const binds = { ...DEFAULT_BINDS, ...saved.binds };
+  // an action added in an update starts unbound if the player already uses its default key for something else
+  if (saved.binds) for (const a in DEFAULT_BINDS) if (!(a in saved.binds) && Object.values(saved.binds).includes(DEFAULT_BINDS[a])) binds[a] = '';
+  return { ...DEFAULTS, ...saved, binds, ch: { ...DEFAULTS.ch, ...saved.ch }, vol: { ...DEFAULTS.vol, ...saved.vol } };
 })();
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
@@ -175,6 +178,13 @@ let ammoBySlot = [0, 0], reserveBySlot = [0, 0], refills = 0;
 let armor = 0, helmet = false;
 let GEAR = {};
 let buyOpen = false;
+// battle royale: attachments per gun, spare items, med kits (server's inv); table from the welcome
+let ATTACH = {}, att = [{}, {}], bag = [], meds = 0, bagOpen = false;
+const menuOpen = () => buyOpen || bagOpen;
+// magazine size with an extended mag; zoom with a scope; a 4x scope gets the full scope overlay
+const magOf = (i) => { const W = WEAPONS[slots[i]]; return W ? Math.round(W.mag * (att[i].mag ? ATTACH[att[i].mag].mag : 1)) : 0; };
+const aimZoom = () => { const W = wp(), sc = att[cur].scope; return sc && !W.scope ? Math.max(W.zoom || 1, ATTACH[sc].zoom) : W.zoom || 1; };
+const scopeOn = () => !!(wp().scope || att[cur].scope === 'scope4');
 // spray: shots in the current burst + view kick that recovers back to where you aimed
 let sprayN = 0, recoilP = 0, recoilY = 0;
 // lean (-1 left … 1 right) and slide
@@ -878,18 +888,27 @@ window.addEventListener('keydown', (e) => {
   if (settingsOpen) { if (e.code === 'Escape') closeSettings(); return; } // the menu has its own keys
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return; // typing (chat, name, code)
   const act = actionOf(e.code);
-  if (playing && act === 'chat' && !buyOpen && !isPaused()) { e.preventDefault(); openChat(); return; }
-  if (act === 'scores') { e.preventDefault(); scoreboardOpen = true; syncScoreboard(); }
+  if (playing && act === 'chat' && !menuOpen() && !isPaused()) { e.preventDefault(); openChat(); return; }
+  if (act === 'scores') {
+    e.preventDefault();
+    if (playing && matchMode === 'br' && !outOfMatch) { if (!e.repeat && !isPaused()) toggleBag(); return; } // battle royale: Tab is the bag
+    scoreboardOpen = true; syncScoreboard();
+  }
   if (playing) {
     if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
-    if (e.code === 'Escape' && !buyOpen && !e.repeat) { isPaused() ? resumeGame() : showPause(); return; }
+    if (e.code === 'Escape' && !menuOpen() && !e.repeat) { isPaused() ? resumeGame() : showPause(); return; }
     if (isPaused()) return;
     if (act === 'buy' && !e.repeat) { if (matchMode !== 'br') toggleBuy(); }
     else if (buyOpen) {
       const i = e.code.startsWith('Digit') ? Number(e.code.slice(5)) - 1 : -1;
       if (i >= 0 && BUY_LIST[i]) buy(BUY_LIST[i]);
       if (e.code === 'Escape') toggleBuy(false);
+    } else if (bagOpen) {
+      if (e.code === 'Escape') toggleBag(false);
+      if (act === 'heal' && !e.repeat) heal();
     } else if (alive && !e.repeat) {
+      if (act === 'interact' && nearLoot) send({ t: 'pickup', id: nearLoot.id });
+      if (act === 'heal') heal();
       if (act === 'reload') startReload();
       if (act === 'slot1') switchSlot(0);
       if (act === 'slot2') switchSlot(1);
@@ -921,16 +940,16 @@ let noLock = false;
 function lockPointer() { canvas.requestPointerLock()?.catch?.(() => {}); }
 
 window.addEventListener('mousemove', (e) => {
-  if (!(locked || noLock) || !playing || !alive || buyOpen || isPaused()) return;
+  if (!(locked || noLock) || !playing || !alive || menuOpen() || isPaused()) return;
   // slower turning while zoomed in, times the player's own aim / scope multiplier
-  const mult = aiming ? (wp().scope ? S.scopeSens : S.adsSens) : 1;
+  const mult = aiming ? (scopeOn() ? S.scopeSens : S.adsSens) : 1;
   const k = 0.0022 * S.sens * mult * (fov / BASE_FOV);
   yaw -= e.movementX * k;
   pitch = clamp(pitch - e.movementY * k * (S.invertY ? -1 : 1), -1.52, 1.52);
 });
 window.addEventListener('contextmenu', (e) => { if (playing) e.preventDefault(); });
 window.addEventListener('mousedown', (e) => {
-  if (!playing || !alive || buyOpen || isPaused() || chatOpen) return;
+  if (!playing || !alive || menuOpen() || isPaused() || chatOpen) return;
   if (!locked) { lockPointer(); if (!noLock) return; }
   if (e.button === 2) { aiming = S.aimToggle ? !aiming : true; return; }
   if (e.button !== 0) return;
@@ -941,13 +960,13 @@ window.addEventListener('mouseup', (e) => {
   if (e.button === 0) firing = false;
   if (e.button === 2 && !S.aimToggle) aiming = false;
 });
-window.addEventListener('wheel', (e) => { if (playing && alive && !buyOpen && !isPaused() && !chatOpen && Math.abs(e.deltaY) > 0) switchSlot(1 - cur); });
+window.addEventListener('wheel', (e) => { if (playing && alive && !menuOpen() && !isPaused() && !chatOpen && Math.abs(e.deltaY) > 0) switchSlot(1 - cur); });
 
 document.addEventListener('pointerlockchange', () => {
   locked = document.pointerLockElement === canvas;
   if (locked) noLock = false;
   if (!locked) { firing = false; aiming = false; }
-  if (playing && !locked && !noLock && !buyOpen) ui.resume.classList.remove('hidden');
+  if (playing && !locked && !noLock && !menuOpen()) ui.resume.classList.remove('hidden');
   else ui.resume.classList.add('hidden');
 });
 document.addEventListener('pointerlockerror', () => {
@@ -993,6 +1012,8 @@ function applyInv(m) {
     for (let i = 0; i < 2; i++) if (m.slots[i]) reserveBySlot[i] = WEAPONS[m.slots[i]].reserve;
     banner('AMMO REFILLED', 900);
   }
+  if (m.ammo) { ammoBySlot = [...m.ammo]; reserveBySlot = [...m.reserve]; } // the server's count is the one that counts
+  if (m.att) { att = m.att; bag = m.bag; meds = m.meds; }
   const changedGun = m.slots[m.cur] !== slots[cur] || m.cur !== cur;
   slots = m.slots; cur = m.cur; money = m.money;
   if (m.armor !== undefined) { armor = m.armor; helmet = m.helmet; updateHealthUI(); }
@@ -1000,6 +1021,7 @@ function applyInv(m) {
   showViewModel(slots[cur]);
   updateWeaponUI();
   if (buyOpen) renderBuy();
+  if (bagOpen) renderBag();
 }
 
 function switchSlot(i) {
@@ -1114,7 +1136,7 @@ function tryShoot(nowT) {
 
   // recoil follows the gun's spray pattern; less while aiming or low
   const [kp, ky] = sprayKick(W, slots[cur], sprayN++);
-  const steady = (aiming ? 0.6 : 1) * (stance === 'stand' ? 1 : 0.7);
+  const steady = (aiming ? 0.6 : 1) * (stance === 'stand' ? 1 : 0.7) * (att[cur].grip ? ATTACH.grip.recoil : 1);
   recoilP = clamp(recoilP + kp * steady, 0, 0.6);
   recoilY += ky * steady;
   vmKick = Math.min(0.16, vmKick + 0.02 + kp * 1.5);
@@ -1146,8 +1168,8 @@ function muzzleWorldPos() {
 
 function startReload() {
   const W = wp();
-  if (reloading || !slots[cur] || ammoBySlot[cur] === W.mag) return;
-  if (reserveBySlot[cur] <= 0) { banner('NO SPARE AMMO — B to buy', 1000); return; }
+  if (reloading || !slots[cur] || ammoBySlot[cur] >= magOf(cur)) return;
+  if (reserveBySlot[cur] <= 0) { banner(matchMode === 'br' ? 'NO SPARE AMMO — find an ammo box' : 'NO SPARE AMMO — B to buy', 1000); return; }
   reloading = true;
   aiming = false;
   reloadEnd = performance.now() + W.reloadMs;
@@ -1158,7 +1180,7 @@ function startReload() {
 }
 function finishReload() {
   const W = wp();
-  const take = Math.min(W.mag - ammoBySlot[cur], reserveBySlot[cur]);
+  const take = Math.min(magOf(cur) - ammoBySlot[cur], reserveBySlot[cur]);
   ammoBySlot[cur] += take; reserveBySlot[cur] -= take;
   reloading = false;
   ui.reloadTip.classList.remove('on');
@@ -1180,10 +1202,11 @@ function updateWeaponUI() {
   const W = wp(), a = ammoBySlot[cur];
   ui.ammoNum.textContent = a;
   ui.ammoMax.textContent = '/ ' + (reserveBySlot[cur] ?? 0);
-  ui.ammoNum.style.color = a === 0 ? '#ff6b5a' : a <= Math.ceil(W.mag / 5) ? '#ffb340' : '#e8edf2';
+  ui.ammoNum.style.color = a === 0 ? '#ff6b5a' : a <= Math.ceil(magOf(cur) / 5) ? '#ffb340' : '#e8edf2';
   $('money').textContent = '$' + money;
   $('slots').innerHTML = slots.map((w, i) =>
-    `<div class="slot ${i === cur ? 'on' : ''} ${w ? '' : 'empty'}"><b>${i + 1}</b> ${w ? WEAPONS[w].name : 'empty'}</div>`).join('');
+    `<div class="slot ${i === cur ? 'on' : ''} ${w ? '' : 'empty'}"><b>${i + 1}</b> ${w ? WEAPONS[w].name : 'empty'}${Object.keys(att[i]).length ? ' <i>+' + Object.keys(att[i]).length + '</i>' : ''}</div>`).join('');
+  if (matchMode === 'br') $('brMeds').textContent = '✚ ' + meds + (meds ? ' · ' + keyName(S.binds.heal) : '');
 }
 // red arc around the crosshair pointing toward whoever hit you
 let hurtDirTimer = null;
@@ -1278,7 +1301,7 @@ function connect(name, first) {
 function leaveGame() {
   setBrHud(false); outOfMatch = false; zoneState = null;
   matchEndsAt = 0;
-  toggleBuy(false);
+  toggleBuy(false); toggleBag(false);
   closeChat();
   playing = false; alive = false; firing = false; aiming = false;
   ui.scope.classList.add('hidden');
@@ -1301,6 +1324,8 @@ function onMessage(m) {
       ui.lobby.classList.add('hidden');
       WEAPONS = m.weapons; GEAR = m.gear || {}; STANCES = m.stances || STANCES;
       armor = 0; helmet = false; refills = 0;
+      ATTACH = m.attach || {}; PICKUP_RANGE = m.pickupRange || 2.6; BAG_SLOTS = m.bagSlots || 8; att = [{}, {}]; bag = []; meds = 0;
+      resetLoot(m.loot);
       buildWorld(m);
       const me = m.players.find((p) => p.i === myId);
       if (me) { px = me.x; py = me.y; pz = me.z; yaw = me.w; pitch = me.h; }
@@ -1328,6 +1353,8 @@ function onMessage(m) {
     }
     case 'inv': if (WEAPONS.pistol) applyInv(m); break; // the join-time copy can arrive before welcome; welcome is followed by another
     case 'buyfail': banner(m.why.toUpperCase(), 1200); break;
+    case 'lootAdd': m.items.forEach(addLootItem); lootAt = 0; break;
+    case 'lootDel': removeLootItem(m.id); lootAt = 0; break;
     case 'full':
       closeReason = 'That room is full — try another';
       ws.close();
@@ -1392,7 +1419,7 @@ function onMessage(m) {
       killfeedAdd(m.killer, victimName, m.head, m.killer === (players.get(myId)?.name || ''), victimIsMe, WEAPONS[m.w]?.name);
       if (victimIsMe) {
         alive = false; firing = false; aiming = false;
-        toggleBuy(false);
+        toggleBuy(false); toggleBag(false);
         deathUntil = m.rs ? performance.now() + m.rs : 0; // 0: no respawn (battle royale elimination; 'placed' follows)
         ui.killerLine.textContent = 'Killed by ' + m.killer + (m.head ? ' (headshot)' : '');
         $('respawnLine').classList.toggle('hidden', !m.rs);
@@ -1550,10 +1577,10 @@ function updateCamera(nowT, dt) {
 
   // zoom: aim-down-sights per weapon, slight FOV boost while sprinting
   const W = wp();
-  const target = aiming && alive ? BASE_FOV / (W.zoom || 1) : BASE_FOV + (sprinting ? 6 : 0);
+  const target = aiming && alive ? BASE_FOV / aimZoom() : BASE_FOV + (sprinting ? 6 : 0);
   fov += (target - fov) * Math.min(1, dt * 14);
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = fov; camera.updateProjectionMatrix(); }
-  const scoped = aiming && alive && W.scope && fov < BASE_FOV / 2;
+  const scoped = aiming && alive && scopeOn() && fov < BASE_FOV / 2;
   ui.scope.classList.toggle('hidden', !scoped);
   ui.hud.classList.toggle('aiming', aiming && alive);
   // dynamic crosshair: opens up while moving, in the air and spraying
@@ -1587,7 +1614,7 @@ function frame() {
     updateRemotes(nowT);
     updateEffects(nowT);
     followSun();
-    if (isBrMap) updateBrHud(nowT);
+    if (isBrMap) { updateBrHud(nowT); updateLoot(nowT); }
 
     if (matchEndsAt) {
       const left = Math.max(0, Math.ceil((matchEndsAt - nowT) / 1000));
@@ -1630,6 +1657,103 @@ function setBrHud(on) {
   $('moneyWrap').classList.toggle('hidden', on);
   if (!on) { $('zoneWarn').classList.add('hidden'); ui.hud.classList.remove('outside'); zoneWall.visible = zoneNext.visible = false; }
 }
+/* ------------------------------------------------------ battle royale loot */
+// what's on the ground (the server's list): drawn as small coloured boxes, F picks up the nearest
+let PICKUP_RANGE = 2.6, BAG_SLOTS = 8, nearLoot = null, lootAt = 0, bagSig = '';
+const loot = new Map(); // id -> { id, k, x, z, mesh }
+const lootGroup = new THREE.Group();
+scene.add(lootGroup);
+const LOOT_DRAW = 70; // further than this isn't drawn
+const LOOT_LOOK = (() => {
+  const mat = (c) => new THREE.MeshLambertMaterial({ color: c, emissive: c, emissiveIntensity: 0.4 });
+  const gun = new THREE.BoxGeometry(0.95, 0.16, 0.24), small = new THREE.BoxGeometry(0.34, 0.22, 0.34), box = new THREE.BoxGeometry(0.5, 0.3, 0.4);
+  return { gun: [gun, mat(0xe07b2a)], attach: [small, mat(0x4fd1c5)], medkit: [box, mat(0xf2f4f6)], ammo: [small, mat(0xd9b12f)], kevlar: [box, mat(0x3b74c9)], helmet: [small, mat(0x3b74c9)] };
+})();
+const lootName = (k) => (WEAPONS[k] || ATTACH[k] || { medkit: { name: 'Med kit' }, ammo: { name: 'Ammo box' }, kevlar: { name: 'Body armor' }, helmet: { name: 'Helmet + armor' } }[k] || { name: k }).name;
+function addLootItem(it) {
+  const [g, m] = LOOT_LOOK[WEAPONS[it.k] ? 'gun' : ATTACH[it.k] ? 'attach' : it.k] || LOOT_LOOK.ammo;
+  const mesh = new THREE.Mesh(g, m);
+  mesh.position.set(it.x, 0.2, it.z);
+  mesh.rotation.y = it.id * 2.4;
+  lootGroup.add(mesh);
+  loot.set(it.id, { ...it, mesh });
+}
+function removeLootItem(id) {
+  const it = loot.get(id);
+  if (it) { lootGroup.remove(it.mesh); loot.delete(id); }
+}
+function resetLoot(items) { lootGroup.clear(); loot.clear(); nearLoot = null; (items || []).forEach(addLootItem); }
+const lootNear = () => [...loot.values()].map((it) => [Math.hypot(it.x - px, it.z - pz), it])
+  .filter(([d]) => d < PICKUP_RANGE).sort((a, b) => a[0] - b[0]).map(([, it]) => it);
+function updateLoot(nowT) {
+  if (nowT - lootAt < 150) return; // a few times a second is plenty
+  lootAt = nowT;
+  for (const it of loot.values()) it.mesh.visible = Math.abs(it.x - px) < LOOT_DRAW && Math.abs(it.z - pz) < LOOT_DRAW;
+  const near = alive ? lootNear() : [];
+  nearLoot = near[0] || null;
+  const tip = $('pickupTip');
+  tip.classList.toggle('hidden', !nearLoot || bagOpen);
+  if (nearLoot) tip.innerHTML = '<b>' + keyName(S.binds.interact) + '</b> ' + lootName(nearLoot.k) + (near.length > 1 ? ' <span class="dim">· ' + keyName(S.binds.scores) + ' bag (' + near.length + ' here)</span>' : '');
+  const sig = near.map((it) => it.id).join();
+  if (bagOpen && sig !== bagSig) renderBag();
+}
+function heal() {
+  if (meds <= 0) return banner('NO MED KITS', 900);
+  if (hp >= START_HP) return banner('HEALTH IS FULL', 900);
+  send({ t: 'heal' });
+  sfxReload();
+}
+
+// the bag (Tab in battle royale): what's in reach, your two guns with their attachments, and your backpack
+function toggleBag(open = !bagOpen) {
+  if (!playing || (open && !alive)) open = false;
+  if (open === bagOpen) return;
+  bagOpen = open;
+  $('bag').classList.toggle('hidden', !open);
+  firing = false; aiming = false;
+  if (open) { renderBag(); if (locked) document.exitPointerLock(); }
+  else if (playing && !locked && !noLock) lockPointer();
+}
+const PARTS = [['scope', 'Scope'], ['grip', 'Grip'], ['mag', 'Magazine']];
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function renderBag() {
+  const near = lootNear();
+  bagSig = near.map((it) => it.id).join();
+  const btn = (label, data, cls = '') => '<button class="bagBtn ' + cls + '" ' + Object.entries(data).map(([k, v]) => 'data-' + k + '="' + v + '"').join(' ') + '>' + label + '</button>';
+  $('bagNear').innerHTML = near.length
+    ? near.map((it) => '<div class="bagRow"><span>' + esc(lootName(it.k)) + '</span>' + btn('Pick up', { a: 'pick', id: it.id }, 'go') + '</div>').join('')
+    : '<p class="dim">Nothing in reach. Walk up to an item.</p>';
+  $('bagGuns').innerHTML = [0, 1].map((i) => {
+    const w = slots[i];
+    if (!w) return '<div class="gunCard empty"><b>' + (i + 1) + '</b> empty</div>';
+    return '<div class="gunCard' + (i === cur ? ' on' : '') + '"><div class="bagRow"><span><b>' + (i + 1) + '</b> ' + esc(WEAPONS[w].name) +
+      ' <span class="dim">' + ammoBySlot[i] + ' / ' + reserveBySlot[i] + '</span></span>' + btn('Drop', { a: 'dropgun', slot: i }) + '</div>' +
+      '<div class="parts">' + PARTS.map(([p, label]) => att[i][p]
+        ? btn(esc(ATTACH[att[i][p]].name) + ' ✕', { a: 'unequip', slot: i, part: p }, 'part on')
+        : '<span class="part">' + label + ' —</span>').join('') + '</div></div>';
+  }).join('');
+  $('bagCount').textContent = bag.length + ' / ' + BAG_SLOTS;
+  $('bagPack').innerHTML =
+    '<div class="bagRow"><span>Med kits ×' + meds + ' <span class="dim">(+50 HP)</span></span>' +
+      (meds ? btn('Use · ' + keyName(S.binds.heal), { a: 'heal' }, 'go') + btn('Drop', { a: 'dropmed' }) : '') + '</div>' +
+    '<div class="bagRow"><span>Armor ' + Math.round(armor) + (helmet ? ' + helmet' : '') + '</span></div>' +
+    bag.map((k, j) => '<div class="bagRow"><span>' + esc(ATTACH[k]?.name || k) + '</span>' +
+      [0, 1].filter((i) => slots[i]).map((i) => btn('On gun ' + (i + 1), { a: 'equip', bag: j, slot: i }, 'go')).join('') +
+      btn('Drop', { a: 'dropbag', bag: j }) + '</div>').join('');
+}
+$('bag').addEventListener('click', (e) => {
+  const b = e.target.closest('.bagBtn');
+  if (!b) { if (e.target.id === 'bagClose') toggleBag(false); return; }
+  const d = b.dataset, n = (v) => Number(v);
+  if (d.a === 'pick') send({ t: 'pickup', id: n(d.id) });
+  else if (d.a === 'unequip') send({ t: 'unequip', slot: n(d.slot), part: d.part });
+  else if (d.a === 'equip') send({ t: 'equip', bag: n(d.bag), slot: n(d.slot) });
+  else if (d.a === 'dropgun') send({ t: 'drop', slot: n(d.slot) });
+  else if (d.a === 'dropbag') send({ t: 'drop', bag: n(d.bag) });
+  else if (d.a === 'dropmed') send({ t: 'drop', meds: 1 });
+  else if (d.a === 'heal') heal();
+});
+
 // eliminated / joined late: a death card without the respawn countdown, and the overhead camera
 function showOut(title, line) {
   outOfMatch = true; alive = false; firing = false; aiming = false;
@@ -1735,7 +1859,8 @@ const SETTINGS_TABS = {
 const BIND_LABELS = {
   forward: 'Move forward', back: 'Move back', left: 'Move left', right: 'Move right', jump: 'Jump', sprint: 'Sprint',
   crouch: 'Crouch / slide', prone: 'Prone', leanL: 'Lean left', leanR: 'Lean right', reload: 'Reload',
-  slot1: 'Primary gun', slot2: 'Secondary gun', buy: 'Buy menu', scores: 'Scoreboard', chat: 'Chat', mute: 'Mute',
+  slot1: 'Primary gun', slot2: 'Secondary gun', buy: 'Buy menu', scores: 'Scoreboard / bag (battle royale)', chat: 'Chat', mute: 'Mute',
+  interact: 'Pick up (battle royale)', heal: 'Use med kit',
 };
 const getPath = (path) => path.split('.').reduce((o, k) => o[k], S);
 function setSetting(path, v) {
@@ -1762,7 +1887,7 @@ function applySettings() {
   if (!S.showFps && !(S.showPing && playing)) $('stats').textContent = '';
 }
 
-const keyName = (code) => code.replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$|Right$/, (m) => ' ' + m[0]).replace('Space', 'Space');
+const keyName = (code) => !code ? 'Unbound' : code.replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$|Right$/, (m) => ' ' + m[0]).replace('Space', 'Space');
 let settingsOpen = false, settingsTab = 'controls', binding = null;
 function renderSettings() {
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === settingsTab));

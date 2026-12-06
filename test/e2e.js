@@ -453,7 +453,54 @@ async function main() {
   ok(fresh && fresh.ps[0].sp === 1, 'a fresh spawn is protected');
   await sleep(1800);
   ok(lia.lastSnap.ps[0].sp === 0, 'spawn protection wears off');
-  lia.close(); sp.kill();
+  lia.close();
+
+  // --- battle royale loot (same server: the zone runs at normal speed there) ---
+  const max = new Client('Max', { t: 'create' }, 3124);
+  await max.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Max)');
+  max.send({ t: 'settings', mode: 'br', bots: 0 });
+  await max.waitFor((m) => m.t === 'lobby' && m.settings.mode === 'br' && m.settings.bots === 0, 2000, 'max br');
+  max.send({ t: 'start' });
+  const mw = await max.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Max)');
+  await max.waitFor((m) => m.t === 'snap', 2000, 'snap(Max)');
+  const maxMe = () => max.lastSnap.ps.find((p) => p.i === mw.id);
+  const maxInv = () => [...max.events].reverse().find((m) => m.t === 'inv');
+  ok(mw && mw.loot.length > 100 && mw.attach.grip, `loot is spread over the map (${mw?.loot.length} items)`);
+  // walk to the closest attachment with a clear straight path (a body-wide lane, not just a line)
+  const mx0 = maxMe();
+  const clear = (it) => {
+    const L = Math.hypot(it.x - mx0.x, it.z - mx0.z), dx = (it.x - mx0.x) / L, dz = (it.z - mx0.z) / L;
+    return [-0.5, 0, 0.5].every((o) => rayBoxes2D(mw.boxes, mx0.x - dz * o, mx0.z + dx * o, dx, dz, L, mw.arena.half) >= L);
+  };
+  const target = mw.loot.filter((it) => mw.attach[it.k] && clear(it))
+    .sort((a, b) => Math.hypot(a.x - mx0.x, a.z - mx0.z) - Math.hypot(b.x - mx0.x, b.z - mx0.z))[0];
+  const far = mw.loot.find((it) => Math.hypot(it.x - mx0.x, it.z - mx0.z) > 20);
+  max.send({ t: 'pickup', id: far.id });
+  await sleep(300);
+  ok(!max.events.some((m) => m.t === 'lootDel' && m.id === far.id), 'an item out of reach can\'t be picked up');
+  for (let i = 0; i < 400 && target; i++) {
+    const p = maxMe(), L = Math.hypot(target.x - p.x, target.z - p.z);
+    if (L < 1.5) break;
+    const step = Math.min(0.6, L);
+    max.send({ t: 'state', x: p.x + (target.x - p.x) / L * step, y: 0, z: p.z + (target.z - p.z) / L * step, yaw: 0, pitch: 0 });
+    await sleep(60);
+  }
+  max.send({ t: 'pickup', id: target?.id });
+  const got = await max.waitFor((m) => m.t === 'lootDel' && m.id === target?.id, 2000, 'attachment picked up');
+  const part = target && mw.attach[target.k].part;
+  await sleep(150);
+  ok(got && maxInv().att[0][part] === target.k, `walked ${target ? Math.round(Math.hypot(target.x - mx0.x, target.z - mx0.z)) : '?'} m and picked up a ${mw.attach[target?.k]?.name}: it goes straight onto the gun in hand`);
+  max.send({ t: 'unequip', slot: 0, part }); await sleep(200);
+  ok(!maxInv().att[0][part] && maxInv().bag.includes(target?.k), 'taking it off puts it in the backpack');
+  max.send({ t: 'equip', bag: 0, slot: 0 }); await sleep(200);
+  ok(maxInv().att[0][part] === target?.k && maxInv().bag.length === 0, 'putting it back on the gun from the backpack');
+  max.send({ t: 'drop', slot: 0 });
+  const dropped = await max.waitFor((m) => m.t === 'lootAdd' && m.items.some((it) => it.k === 'pistol'), 2000, 'gun dropped');
+  await sleep(150);
+  ok(dropped && maxInv().slots[0] === null && maxInv().bag.includes(target?.k), 'dropping the gun leaves it on the ground; its attachment goes to the backpack');
+  max.send({ t: 'pickup', id: dropped?.items.find((it) => it.k === 'pistol').id }); await sleep(250);
+  ok(maxInv().slots.includes('pistol') && maxInv().ammo[maxInv().slots.indexOf('pistol')] === 12, 'picking the gun back up, with a full magazine');
+  max.close(); sp.kill();
 
   // --- battle royale (server side): own map, zone in snapshots, last one standing ---
   const ray = new Client('Ray');

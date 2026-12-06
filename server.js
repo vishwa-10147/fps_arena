@@ -72,6 +72,22 @@ const GEAR = {
   helmet: { name: 'Kevlar + Helmet', price: 650 },
   ammo:   { name: 'Ammo refill',     price: 100 },
 };
+// battle royale attachments: one per part per gun. grip = recoil multiplier (client), zoom = aim zoom, mag = magazine size multiplier
+const ATTACH = {
+  grip:   { name: 'Vertical grip', part: 'grip', recoil: 0.6 },
+  scope2: { name: '2x scope',      part: 'scope', zoom: 2 },
+  scope4: { name: '4x scope',      part: 'scope', zoom: 4 },
+  extmag: { name: 'Extended mag',  part: 'mag', mag: 1.5 },
+};
+// what lies on the ground in battle royale, and how often (weights)
+const LOOT_WEIGHTS = {
+  smg: 10, shotgun: 8, rifle: 9, lmg: 3, sniper: 3, deagle: 6,
+  ammo: 14, kevlar: 6, helmet: 4, medkit: 12, grip: 6, scope2: 6, scope4: 3, extmag: 5,
+};
+const PICKUP_RANGE = 2.6; // m from the player's feet
+const BAG_SLOTS = 8;      // spare attachments you can carry
+const MAX_MEDS = 5;
+const MEDKIT_HP = 50;
 const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
 const MAX_PEN_WALLS = 2;
 
@@ -303,6 +319,7 @@ function makePlayer(room, name, color, ws, isBot) {
     kills: 0, deaths: 0,
     lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0, protectedUntil: 0,
     ammo: [0, 0], reserve: [0, 0], reloadUntil: 0, // server-side magazine + spare rounds per slot
+    att: [{}, {}], bag: [], meds: 0, lastHealAt: 0, // battle royale: attachments per gun slot, spare attachments, med kits
     money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
     armor: 0, helmet: false, ammoRefills: 0,
     stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
@@ -348,6 +365,7 @@ function respawn(pl) {
   pl.slots = ['pistol', null];
   pl.cur = 0;
   pl.armor = 0; pl.helmet = false;
+  pl.att = [{}, {}]; pl.bag = []; pl.meds = 0;
   pl.protectedUntil = now() + SPAWN_PROTECT_MS;
   if (pl.isBot && isBr(pl.room)) pl.slots = [BR_BOT_GUNS[Math.floor(Math.random() * BR_BOT_GUNS.length)], 'pistol'];
   else if (pl.isBot) botBuy(pl);
@@ -360,12 +378,15 @@ function respawn(pl) {
 const weaponOf = (pl) => WEAPONS[pl.slots[pl.cur]] || WEAPONS.pistol;
 const BR_BOT_GUNS = ['smg', 'shotgun', 'rifle', 'rifle', 'deagle'];
 
+// magazine size for a slot, with an extended mag attached
+const magOf = (pl, i) => { const w = WEAPONS[pl.slots[i]]; return w ? Math.round(w.mag * (pl.att[i].mag ? ATTACH.extmag.mag : 1)) : 0; };
+
 // ammo: full magazine + spare rounds for a slot (or every slot)
 function fillAmmo(pl, only = null) {
   for (let i = 0; i < 2; i++) {
     if (only !== null && i !== only) continue;
     const w = WEAPONS[pl.slots[i]];
-    pl.ammo[i] = w ? w.mag : 0;
+    pl.ammo[i] = magOf(pl, i);
     pl.reserve[i] = w ? w.reserve : 0;
   }
   pl.reloadUntil = 0;
@@ -374,7 +395,7 @@ function fillAmmo(pl, only = null) {
 function settleReload(pl) {
   if (!pl.reloadUntil || now() < pl.reloadUntil) return;
   const w = weaponOf(pl), i = pl.cur;
-  const take = Math.min(w.mag - pl.ammo[i], pl.reserve[i]);
+  const take = Math.min(magOf(pl, i) - pl.ammo[i], pl.reserve[i]);
   pl.ammo[i] += take; pl.reserve[i] -= take;
   pl.reloadUntil = 0;
 }
@@ -382,13 +403,148 @@ function handleReload(pl) {
   if (!pl || !pl.alive) return;
   settleReload(pl);
   const w = weaponOf(pl), i = pl.cur;
-  if (pl.reloadUntil || pl.ammo[i] >= w.mag || pl.reserve[i] <= 0) return;
+  if (pl.reloadUntil || pl.ammo[i] >= magOf(pl, i) || pl.reserve[i] <= 0) return;
   pl.reloadUntil = now() + Math.max(0, w.reloadMs - RELOAD_SLACK_MS);
 }
 // the server's count wins: a rejected shot tells the client what it really has
 const sendAmmo = (pl) => pl.ws && send(pl.ws, { t: 'ammo', slot: pl.cur, mag: pl.ammo[pl.cur], reserve: pl.reserve[pl.cur] });
 function sendInv(pl) {
-  if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills });
+  if (pl.ws) send(pl.ws, { t: 'inv', money: pl.money, slots: pl.slots, cur: pl.cur, armor: Math.round(pl.armor), helmet: pl.helmet, refills: pl.ammoRefills,
+    att: pl.att, bag: pl.bag, meds: pl.meds, ammo: pl.ammo, reserve: pl.reserve });
+}
+
+/* ------------------------------------------------------------------- loot */
+let nextLootId = 1;
+function pickLoot() {
+  const total = Object.values(LOOT_WEIGHTS).reduce((a, b) => a + b, 0);
+  let n = Math.random() * total;
+  for (const [k, w] of Object.entries(LOOT_WEIGHTS)) if ((n -= w) < 0) return k;
+  return 'ammo';
+}
+function addLoot(room, k, x, z) {
+  const [cx, cz] = collide(x, z, 0.4, room.map); // never inside a wall or rock
+  const item = { id: nextLootId++, k, x: r2(cx), z: r2(cz) };
+  room.loot.set(item.id, item);
+  return item;
+}
+function spawnLoot(room) {
+  room.loot = new Map();
+  for (const [x, z] of room.map.lootSpots) {
+    addLoot(room, pickLoot(), x, z);
+    if (Math.random() < 0.35) addLoot(room, 'ammo', x + 0.8, z + 0.5); // guns are better with spare rounds nearby
+  }
+}
+// drop items at a player's feet and tell everyone
+function dropAt(pl, kinds) {
+  const items = kinds.map((k) => { const a = Math.random() * Math.PI * 2; return addLoot(pl.room, k, pl.x + Math.cos(a) * 0.9, pl.z + Math.sin(a) * 0.9); });
+  if (items.length) broadcast(pl.room, { t: 'lootAdd', items });
+}
+// a gun leaving a slot: its attachments go to the bag (or the ground if the bag is full)
+function stripGun(pl, i) {
+  const spill = [];
+  for (const k of Object.values(pl.att[i])) (pl.bag.length < BAG_SLOTS ? pl.bag : spill).push(k);
+  pl.att[i] = {};
+  return spill;
+}
+// battle royale death: guns, med kits and spare attachments fall where you died
+function dropAll(pl) {
+  if (!pl.room.loot) return;
+  const kinds = [];
+  for (let i = 0; i < 2; i++) if (pl.slots[i] && pl.slots[i] !== 'pistol') { kinds.push(pl.slots[i], ...Object.values(pl.att[i])); }
+  kinds.push(...pl.bag, ...Array(pl.meds).fill('medkit'));
+  pl.att = [{}, {}]; pl.bag = []; pl.meds = 0;
+  dropAt(pl, kinds);
+}
+// returns false when the player can't take it (full, or already has better); the item then stays on the ground
+function giveItem(pl, k) {
+  if (WEAPONS[k]) {
+    const owned = pl.slots.indexOf(k);
+    if (owned >= 0) return false; // already carrying this gun
+    const empty = pl.slots.indexOf(null);
+    const slot = empty >= 0 ? empty : pl.cur; // both full: swap with the gun in hand
+    const spill = [];
+    if (pl.slots[slot]) { spill.push(pl.slots[slot], ...stripGun(pl, slot)); }
+    pl.slots[slot] = k;
+    pl.cur = slot;
+    fillAmmo(pl, slot);
+    dropAt(pl, spill);
+  } else if (ATTACH[k]) {
+    const part = ATTACH[k].part, i = pl.cur;
+    if (pl.slots[i] && !pl.att[i][part]) pl.att[i][part] = k; // fits the gun in hand: attach straight away
+    else if (pl.bag.length < BAG_SLOTS) pl.bag.push(k);
+    else return false;
+  } else if (k === 'medkit') {
+    if (pl.meds >= MAX_MEDS) return false;
+    pl.meds++;
+  } else if (k === 'ammo') {
+    pl.ammoRefills++; // client refills its spare rounds when this counter changes
+    for (let i = 0; i < 2; i++) if (pl.slots[i]) pl.reserve[i] = WEAPONS[pl.slots[i]].reserve;
+  } else if (k === 'kevlar') {
+    if (pl.armor >= 100) return false;
+    pl.armor = 100;
+  } else if (k === 'helmet') {
+    if (pl.armor >= 100 && pl.helmet) return false;
+    pl.armor = 100; pl.helmet = true;
+  } else return false;
+  return true;
+}
+function handlePickup(pl, id) {
+  const room = pl && pl.room;
+  if (!pl || !pl.alive || !room.loot) return;
+  const item = room.loot.get(Number(id));
+  if (!item || Math.hypot(item.x - pl.x, item.z - pl.z) > PICKUP_RANGE) return;
+  if (!giveItem(pl, item.k)) return send(pl.ws, { t: 'buyfail', why: item.k === 'medkit' ? 'Med kits full' : 'Can\'t carry that' });
+  room.loot.delete(item.id);
+  broadcast(room, { t: 'lootDel', id: item.id });
+  sendInv(pl);
+}
+// put a spare attachment from the bag on a gun (what was there goes back in the bag)
+function handleEquip(pl, bagIndex, slot) {
+  if (!pl || !pl.alive || (slot !== 0 && slot !== 1) || !pl.slots[slot]) return;
+  const k = pl.bag[bagIndex];
+  if (!ATTACH[k]) return;
+  const part = ATTACH[k].part, prev = pl.att[slot][part];
+  pl.bag.splice(bagIndex, 1);
+  pl.att[slot][part] = k;
+  if (prev) pl.bag.push(prev);
+  sendInv(pl);
+}
+function handleUnequip(pl, slot, part) {
+  if (!pl || !pl.alive || (slot !== 0 && slot !== 1) || !pl.att[slot][part] || pl.bag.length >= BAG_SLOTS) return;
+  pl.bag.push(pl.att[slot][part]);
+  delete pl.att[slot][part];
+  if (part === 'mag') { // magazine shrinks back: extra rounds go to spare
+    const over = pl.ammo[slot] - magOf(pl, slot);
+    if (over > 0) { pl.ammo[slot] -= over; pl.reserve[slot] += over; }
+  }
+  sendInv(pl);
+}
+// drop a gun (slot), a spare attachment (bag index) or one med kit
+function handleDrop(pl, m) {
+  if (!pl || !pl.alive || !pl.room.loot) return;
+  if (m.slot === 0 || m.slot === 1) {
+    const k = pl.slots[m.slot];
+    if (!k) return;
+    const spill = stripGun(pl, m.slot);
+    pl.slots[m.slot] = null; pl.ammo[m.slot] = 0; pl.reserve[m.slot] = 0;
+    if (pl.cur === m.slot && pl.slots[1 - m.slot]) pl.cur = 1 - m.slot;
+    pl.reloadUntil = 0;
+    dropAt(pl, [k, ...spill]);
+  } else if (Number.isInteger(m.bag) && pl.bag[m.bag]) {
+    dropAt(pl, pl.bag.splice(m.bag, 1));
+  } else if (m.meds && pl.meds > 0) {
+    pl.meds--;
+    dropAt(pl, ['medkit']);
+  } else return;
+  sendInv(pl);
+}
+function handleHeal(pl) {
+  const t = now();
+  if (!pl || !pl.alive || pl.meds <= 0 || pl.hp >= START_HP || t - pl.lastHealAt < 1000) return;
+  pl.lastHealAt = t;
+  pl.meds--;
+  pl.hp = Math.min(START_HP, pl.hp + MEDKIT_HP);
+  sendInv(pl);
 }
 
 function handleBuy(pl, w) {
@@ -432,7 +588,7 @@ function startMatch(room) {
   room.phase = 'playing';
   room.map = isBr(room) ? BR_MAP : MAPS[st.map];
   room.endsAt = st.time && !isBr(room) ? now() + st.time * TIME_UNIT_MS : 0;
-  if (isBr(room)) startZone(room);
+  if (isBr(room)) { startZone(room); spawnLoot(room); } else room.loot = null;
   room.matchEnded = false;
   room.teamKills = [0, 0];
   for (const p of room.players.values()) {
@@ -515,6 +671,7 @@ function kill(victim, killer, head, cause = 'the arena') {
 // no respawns: the dead learn their placement; the last one standing wins
 function brKill(room, victim, killer, head, cause) {
   if (killer && killer !== victim) killer.kills++;
+  dropAll(victim); // what they carried is up for grabs
   if (brRespawnOpen(room)) { // early on (respawns on): come back inside the zone
     victim.respawnAt = now() + room.settings.respawn * 1000;
     return broadcast(room, { t: 'killed', victim: victim.id, killer: killer ? killer.name : cause, head: !!head, w: killer ? killer.slots[killer.cur] : null, rs: room.settings.respawn * 1000 });
@@ -1063,6 +1220,8 @@ function sendWelcome(p) {
     mode: room.settings.mode,
     timeLeft: room.endsAt ? Math.max(0, room.endsAt - now()) : 0,
     spectate: !p.alive,
+    loot: room.loot ? [...room.loot.values()] : undefined,
+    attach: ATTACH, bagSlots: BAG_SLOTS, maxMeds: MAX_MEDS, pickupRange: PICKUP_RANGE,
     team: p.team,
     weapons: WEAPONS,
     gear: GEAR,
@@ -1239,6 +1398,21 @@ wss.on('connection', (ws) => {
         break;
       case 'reload':
         handleReload(pl);
+        break;
+      case 'pickup':
+        handlePickup(pl, m.id);
+        break;
+      case 'equip':
+        handleEquip(pl, m.bag, m.slot);
+        break;
+      case 'unequip':
+        if (pl && ['grip', 'scope', 'mag'].includes(m.part)) handleUnequip(pl, m.slot, m.part);
+        break;
+      case 'drop':
+        handleDrop(pl, m);
+        break;
+      case 'heal':
+        handleHeal(pl);
         break;
       case 'buy':
         handleBuy(pl, String(m.w));
