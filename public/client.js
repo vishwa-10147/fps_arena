@@ -10,13 +10,35 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
+/* ---------------------------------------------------------------- settings */
+// Player settings (settings menu), saved per browser. Loaded first: antialias is fixed when the renderer is made.
+const SETTINGS_KEY = 'arenaFpsSettings';
+const DEFAULT_BINDS = {
+  forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD', jump: 'Space', sprint: 'ShiftLeft',
+  crouch: 'KeyC', prone: 'KeyZ', leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', slot1: 'Digit1', slot2: 'Digit2',
+  buy: 'KeyB', scores: 'Tab', chat: 'Enter', mute: 'KeyM',
+};
+const DEFAULTS = {
+  sens: 1, adsSens: 1, scopeSens: 1, invertY: false, crouchToggle: true, aimToggle: false,
+  binds: DEFAULT_BINDS,
+  ch: { color: '#ffffff', len: 7, thick: 2, gap: 4, outline: true, dot: false, opacity: 1, dynamic: true },
+  // medium by default: light enough for laptops (MacBook Air included)
+  quality: 'medium', scale: 1, aa: true, fov: 78, showFps: false, showPing: false,
+  vol: { master: 0.8, guns: 1, ui: 1 }, hitSound: true,
+};
+const S = (() => {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch {}
+  const old = Number(localStorage.getItem('arenaFpsSens')); // before the settings menu existed
+  if (old && saved.sens === undefined) saved.sens = old;
+  return { ...DEFAULTS, ...saved, binds: { ...DEFAULT_BINDS, ...saved.binds }, ch: { ...DEFAULTS.ch, ...saved.ch }, vol: { ...DEFAULTS.vol, ...saved.vol } };
+})();
+const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+
 /* ------------------------------------------------------------ renderer/scene */
 const canvas = document.getElementById('game');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); // bloom + soft shadows get heavy above this
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: S.aa });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.9;
 
@@ -61,6 +83,31 @@ const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.in
 composer.addPass(bloom);
 composer.addPass(new OutputPass()); // applies tone mapping + sRGB; must be last
 
+// graphics presets. low: no shadows, no glow. medium: simple shadows. high: soft shadows + glow.
+// Retina screens report 2+ pixels per point; drawing that many is the biggest cost, so low/medium draw 1.
+const QUALITY = {
+  low:    { shadows: false, soft: false, map: 512,  bloom: false, maxRatio: 1 },
+  medium: { shadows: true,  soft: false, map: 1024, bloom: false, maxRatio: 1 },
+  high:   { shadows: true,  soft: true,  map: 2048, bloom: true,  maxRatio: 1.5 },
+};
+let useBloom = false;
+function applyGraphics() {
+  const q = QUALITY[S.quality] || QUALITY.medium;
+  const ratio = Math.min(window.devicePixelRatio, q.maxRatio) * S.scale;
+  renderer.setPixelRatio(ratio);
+  composer.setPixelRatio(ratio);
+  useBloom = q.bloom;
+  const type = q.soft ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+  if (renderer.shadowMap.enabled !== q.shadows || renderer.shadowMap.type !== type || sun.shadow.mapSize.x !== q.map) {
+    renderer.shadowMap.enabled = q.shadows;
+    renderer.shadowMap.type = type;
+    sun.castShadow = q.shadows;
+    sun.shadow.mapSize.set(q.map, q.map);
+    if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+    scene.traverse((o) => { if (o.material) [].concat(o.material).forEach((m) => { m.needsUpdate = true; }); }); // recompile for the new shadow setup
+  }
+}
+
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
@@ -71,10 +118,9 @@ window.addEventListener('resize', () => {
 scene.add(new THREE.HemisphereLight(0xd6e9ff, 0x59503f, 0.8));
 const sun = new THREE.DirectionalLight(0xfff1d6, 2.6);
 sun.position.copy(SUN_DIR).multiplyScalar(80);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
 Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 10, far: 160 });
 scene.add(sun);
+applyGraphics();
 
 /* ------------------------------------------------------- constants (server) */
 const EYE = 1.6;
@@ -83,7 +129,7 @@ const JUMP = 8.2;
 const GRAVITY = 22;
 const INTERP_DELAY = 120;   // ms behind latest snapshot
 const START_HP = 100;      // must match server.js START_HP
-const BASE_FOV = 78;
+let BASE_FOV = S.fov; // settings: field of view
 // movement feel: speed multipliers per stance, sprint, acceleration (higher = snappier)
 const STANCE_SPEED = { stand: 1, crouch: 0.55, prone: 0.3 };
 const SPRINT = 1.35;
@@ -139,6 +185,7 @@ let colliders = [];       // static meshes for raycasting
 let rayTargets = [];      // statics + remote player groups
 let muted = false;
 let deathUntil = 0;
+let matchEndsAt = 0; // time limit (performance.now clock); 0 = none
 let lastStateSent = 0;
 let shake = 0;
 let vmKick = 0;
@@ -636,10 +683,13 @@ function updateEffects(nowT) {
 }
 
 /* ------------------------------------------------------------------- audio */
-let AC = null, noiseBuf = null;
+let AC = null, noiseBuf = null, masterGain = null;
 function audio() {
   if (!AC) {
     AC = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = AC.createGain();
+    masterGain.gain.value = S.vol.master;
+    masterGain.connect(AC.destination);
     noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.5, AC.sampleRate);
     const d = noiseBuf.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
@@ -651,13 +701,14 @@ function envGain(t0, vol, dur) {
   const g = AC.createGain();
   g.gain.setValueAtTime(vol, t0);
   g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  g.connect(AC.destination);
+  g.connect(masterGain);
   return g;
 }
 // each gun gets its own tone: [noise centre Hz, length s, thump Hz]
 const SHOT_TONE = { pistol: [1300, 0.09, 190], deagle: [700, 0.2, 110], smg: [1600, 0.07, 170], shotgun: [500, 0.3, 80], rifle: [900, 0.13, 150], lmg: [750, 0.14, 120], sniper: [450, 0.35, 90] };
 function sfxShot(vol = 0.5, w = 'rifle') {
-  if (muted) return; const ctx = audio(); const t = ctx.currentTime;
+  vol *= S.vol.guns;
+  if (muted || vol <= 0) return; const ctx = audio(); const t = ctx.currentTime;
   const [hz, len, thump] = SHOT_TONE[w] || SHOT_TONE.rifle;
   const src = ctx.createBufferSource(); src.buffer = noiseBuf;
   const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = hz; bp.Q.value = 0.8;
@@ -667,7 +718,8 @@ function sfxShot(vol = 0.5, w = 'rifle') {
   o.connect(envGain(t, vol * 0.9, len * 0.8)); o.start(t); o.stop(t + len);
 }
 function sfxBlip(freq, dur, vol, type = 'square') {
-  if (muted) return; const ctx = audio(); const t = ctx.currentTime;
+  vol *= S.vol.ui;
+  if (muted || vol <= 0) return; const ctx = audio(); const t = ctx.currentTime;
   const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq;
   o.connect(envGain(t, vol, dur)); o.start(t); o.stop(t + dur);
 }
@@ -688,80 +740,78 @@ function syncScoreboard() {
   if (show) updateScoreboard();
 }
 
+// key bindings: actions -> key codes (settings menu); arrows always look, mouse buttons shoot/aim
+const held = (a) => !!keys[S.binds[a]];
+const actionOf = (code) => Object.keys(S.binds).find((a) => S.binds[a] === code) || (code === 'NumpadEnter' ? 'chat' : null);
+
 window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return; // typing (chat, name, code)
-  if (e.target instanceof HTMLSelectElement) return;
-  if (playing && (e.code === 'Enter' || e.code === 'NumpadEnter') && !buyOpen && !isPaused()) { e.preventDefault(); openChat(); return; }
-  if (e.code === 'Tab') { e.preventDefault(); scoreboardOpen = true; syncScoreboard(); }
+  if (settingsOpen) { if (e.code === 'Escape') closeSettings(); return; } // the menu has its own keys
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return; // typing (chat, name, code)
+  const act = actionOf(e.code);
+  if (playing && act === 'chat' && !buyOpen && !isPaused()) { e.preventDefault(); openChat(); return; }
+  if (act === 'scores') { e.preventDefault(); scoreboardOpen = true; syncScoreboard(); }
   if (playing) {
-    if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+    if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
     if (e.code === 'Escape' && !buyOpen && !e.repeat) { isPaused() ? resumeGame() : showPause(); return; }
     if (isPaused()) return;
-    if (e.code === 'KeyB' && !e.repeat) toggleBuy();
+    if (act === 'buy' && !e.repeat) toggleBuy();
     else if (buyOpen) {
       const i = e.code.startsWith('Digit') ? Number(e.code.slice(5)) - 1 : -1;
       if (i >= 0 && BUY_LIST[i]) buy(BUY_LIST[i]);
       if (e.code === 'Escape') toggleBuy(false);
     } else if (alive && !e.repeat) {
-      if (e.code === 'KeyR') startReload();
-      if (e.code === 'Digit1') switchSlot(0);
-      if (e.code === 'Digit2') switchSlot(1);
-      if (e.code === 'KeyC') {
+      if (act === 'reload') startReload();
+      if (act === 'slot1') switchSlot(0);
+      if (act === 'slot2') switchSlot(1);
+      if (act === 'crouch') {
         if (sprinting && performance.now() >= slideReadyAt) startSlide();
-        else setStance(stance === 'crouch' ? 'stand' : 'crouch');
+        else setStance(S.crouchToggle && stance === 'crouch' ? 'stand' : 'crouch');
       }
-      if (e.code === 'KeyZ') setStance(stance === 'prone' ? 'stand' : 'prone');
+      if (act === 'prone') setStance(stance === 'prone' ? 'stand' : 'prone');
     }
-    if (e.code === 'KeyM') { muted = !muted; banner(muted ? 'MUTED' : 'SOUND ON', 900); }
+    if (act === 'mute') { muted = !muted; banner(muted ? 'MUTED' : 'SOUND ON', 900); }
     if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
-      setSens(sens + (e.code === 'BracketRight' ? 0.1 : -0.1));
-      banner('SENSITIVITY ' + sens.toFixed(2), 900);
+      setSetting('sens', Math.round(clamp(S.sens + (e.code === 'BracketRight' ? 0.1 : -0.1), 0.1, 5) * 100) / 100);
+      banner('SENSITIVITY ' + S.sens.toFixed(2), 900);
     }
   }
   keys[e.code] = true;
 });
 window.addEventListener('keyup', (e) => {
-  if (e.code === 'Tab') { scoreboardOpen = false; syncScoreboard(); }
+  const act = actionOf(e.code);
+  if (act === 'scores') { scoreboardOpen = false; syncScoreboard(); }
+  if (act === 'crouch' && !S.crouchToggle && playing && stance === 'crouch') setStance('stand'); // hold-to-crouch
   keys[e.code] = false;
 });
-window.addEventListener('blur', () => { keys = {}; firing = false; aiming = false; });
-// shortcut: when pointer lock is refused (embedded/iframe browsers) aim with the free cursor,
-// which stops turning at the window edge; arrow keys also turn as a backup.
+window.addEventListener('blur', () => {
+  keys = {}; firing = false; aiming = false;
+  if (!S.crouchToggle && playing && stance === 'crouch') setStance('stand');
+});
 let noLock = false;
 function lockPointer() { canvas.requestPointerLock()?.catch?.(() => {}); }
 
-// mouse sensitivity multiplier: menu/pause sliders and [ ] keys, saved per browser
-let sens = clamp(Number(localStorage.getItem('arenaFpsSens')) || 1, 0.2, 3);
-function setSens(v) {
-  sens = Math.round(clamp(v, 0.2, 3) * 100) / 100;
-  localStorage.setItem('arenaFpsSens', sens);
-  document.querySelectorAll('.sensSlider').forEach((s) => { s.value = sens; });
-  document.querySelectorAll('.sensVal').forEach((o) => { o.textContent = sens.toFixed(2); });
-}
-setSens(sens);
-document.querySelectorAll('.sensSlider').forEach((s) => s.addEventListener('input', () => setSens(Number(s.value))));
-document.querySelectorAll('.sens').forEach((l) => l.addEventListener('click', (e) => e.stopPropagation())); // don't trigger "click to resume"
-
 window.addEventListener('mousemove', (e) => {
   if (!(locked || noLock) || !playing || !alive || buyOpen || isPaused()) return;
-  const k = 0.0022 * sens * (fov / BASE_FOV); // slower turning while zoomed in
+  // slower turning while zoomed in, times the player's own aim / scope multiplier
+  const mult = aiming ? (wp().scope ? S.scopeSens : S.adsSens) : 1;
+  const k = 0.0022 * S.sens * mult * (fov / BASE_FOV);
   yaw -= e.movementX * k;
-  pitch = clamp(pitch - e.movementY * k, -1.52, 1.52);
+  pitch = clamp(pitch - e.movementY * k * (S.invertY ? -1 : 1), -1.52, 1.52);
 });
 window.addEventListener('contextmenu', (e) => { if (playing) e.preventDefault(); });
 window.addEventListener('mousedown', (e) => {
   if (!playing || !alive || buyOpen || isPaused() || chatOpen) return;
   if (!locked) { lockPointer(); if (!noLock) return; }
-  if (e.button === 2) { aiming = true; return; }
+  if (e.button === 2) { aiming = S.aimToggle ? !aiming : true; return; }
   if (e.button !== 0) return;
   firing = true;
   tryShoot(performance.now()); // so a quick tap still fires before mouseup
 });
 window.addEventListener('mouseup', (e) => {
   if (e.button === 0) firing = false;
-  if (e.button === 2) aiming = false;
+  if (e.button === 2 && !S.aimToggle) aiming = false;
 });
-window.addEventListener('wheel', (e) => { if (playing && alive && !buyOpen && Math.abs(e.deltaY) > 0) switchSlot(1 - cur); });
+window.addEventListener('wheel', (e) => { if (playing && alive && !buyOpen && !isPaused() && !chatOpen && Math.abs(e.deltaY) > 0) switchSlot(1 - cur); });
 
 document.addEventListener('pointerlockchange', () => {
   locked = document.pointerLockElement === canvas;
@@ -1020,7 +1070,7 @@ function showHitmarker(part) {
   if (part === 'head') ui.hitmarker.classList.add('head');
   ui.hitmarker.classList.add('show');
   setTimeout(() => ui.hitmarker.classList.remove('show'), 140);
-  part === 'head' ? sfxHead() : sfxHit();
+  if (S.hitSound) part === 'head' ? sfxHead() : sfxHit();
 }
 let bannerTimer = null;
 function banner(text, ms = 2600) {
@@ -1094,6 +1144,7 @@ function connect(name, first) {
 
 // stop showing the match (back to the lobby, or disconnected)
 function leaveGame() {
+  matchEndsAt = 0;
   toggleBuy(false);
   closeChat();
   playing = false; alive = false; firing = false; aiming = false;
@@ -1112,6 +1163,8 @@ function onMessage(m) {
     case 'welcome': {
       myId = m.id;
       roomCode = m.code; matchMode = m.mode; showInvite();
+      matchEndsAt = m.timeLeft ? performance.now() + m.timeLeft : 0;
+      $('matchTimer').classList.toggle('hidden', !matchEndsAt);
       ui.lobby.classList.add('hidden');
       WEAPONS = m.weapons; GEAR = m.gear || {}; STANCES = m.stances || STANCES;
       armor = 0; helmet = false; refills = 0;
@@ -1154,6 +1207,7 @@ function onMessage(m) {
       renderLobby(m);
       break;
     case 'chat': addChat(m); break;
+    case 'pong': pingMs = Math.round(performance.now() - m.c); break;
     case 'snap': if (playing) onSnapshot(m); break;
 
     case 'shot': {
@@ -1197,7 +1251,7 @@ function onMessage(m) {
       if (victimIsMe) {
         alive = false; firing = false; aiming = false;
         toggleBuy(false);
-        deathUntil = performance.now() + 3000;
+        deathUntil = performance.now() + (m.rs || 3000);
         ui.killerLine.textContent = 'Killed by ' + m.killer + (m.head ? ' (headshot)' : '');
         ui.death.classList.remove('hidden');
         syncScoreboard();
@@ -1228,7 +1282,7 @@ function onMessage(m) {
       break;
     }
     case 'leave': removeRemote(m.id); break;
-    case 'winner': banner('🏆 ' + m.name + ' WINS — back to the lobby · next map: ' + m.next, 4800); sfxKill(); break;
+    case 'winner': banner('🏆 ' + m.name + ' WINS — back to the lobby' + (m.vote ? ' · vote for the next map' : ' · next map: ' + m.next), 4800); sfxKill(); break;
   }
 }
 
@@ -1244,8 +1298,8 @@ function resetMotion() {
 
 function updateSelf(dt, nowT) {
   // input → wished direction
-  const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
-  const s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const f = (held('forward') ? 1 : 0) - (held('back') ? 1 : 0);
+  const s = (held('right') ? 1 : 0) - (held('left') ? 1 : 0);
   const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
   const rx = -fz, rz = fx;
   let mx = f * fx + s * rx;
@@ -1255,7 +1309,7 @@ function updateSelf(dt, nowT) {
 
   // sprint: Shift while moving forward and standing, not aiming/reloading
   const sliding = nowT < slideUntil;
-  sprinting = !sliding && !!(keys.ShiftLeft || keys.ShiftRight) && f > 0 && stance === 'stand' && !aiming && onGround && !reloading;
+  sprinting = !sliding && held('sprint') && f > 0 && stance === 'stand' && !aiming && onGround && !reloading;
   if (sprinting) firing = false;
   const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1);
 
@@ -1271,12 +1325,12 @@ function updateSelf(dt, nowT) {
   const moving = Math.hypot(vx, vz) > 0.5;
 
   // arrow-key look
-  yaw += ((keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0)) * 2.4 * sens * dt;
-  pitch = clamp(pitch + ((keys.ArrowUp ? 1 : 0) - (keys.ArrowDown ? 1 : 0)) * 1.8 * sens * dt, -1.52, 1.52);
+  yaw += ((keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0)) * 2.4 * S.sens * dt;
+  pitch = clamp(pitch + ((keys.ArrowUp ? 1 : 0) - (keys.ArrowDown ? 1 : 0)) * 1.8 * S.sens * dt, -1.52, 1.52);
 
   // jump (from crouch/prone, Space stands you up first)
-  if (keys.Space) {
-    if (stance !== 'stand') { setStance('stand'); keys.Space = false; }
+  if (held('jump')) {
+    if (stance !== 'stand') { setStance('stand'); keys[S.binds.jump] = false; }
     else if (onGround) { vy = JUMP; onGround = false; }
   }
   vy -= GRAVITY * dt;
@@ -1290,7 +1344,7 @@ function updateSelf(dt, nowT) {
   bobPhase += dt * (moving && onGround ? 10.5 * (sprinting ? 1.35 : 1) * (stance === 'stand' ? 1 : 0.6) : 0);
 
   // lean: hold Q / E (not prone, not sprinting); pulled back if the head would go into a wall
-  let leanTarget = stance === 'prone' || sprinting ? 0 : (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+  let leanTarget = stance === 'prone' || sprinting ? 0 : (held('leanR') ? 1 : 0) - (held('leanL') ? 1 : 0);
   if (leanTarget) {
     const lx = Math.cos(yaw) * leanTarget * LEAN_OFFSET, lz = -Math.sin(yaw) * leanTarget * LEAN_OFFSET;
     const [hx, hz] = collide(px + lx, pz + lz, 0.2);
@@ -1352,6 +1406,9 @@ function updateCamera(nowT, dt) {
   const scoped = aiming && alive && W.scope && fov < BASE_FOV / 2;
   ui.scope.classList.toggle('hidden', !scoped);
   ui.hud.classList.toggle('aiming', aiming && alive);
+  // dynamic crosshair: opens up while moving, in the air and spraying
+  const spread = S.ch.dynamic ? Math.round(Math.min(14, Math.hypot(vx, vz) * 0.9 + (onGround ? 0 : 6) + sprayN * 1.2)) : 0;
+  if (spread !== shownSpread) { shownSpread = spread; crosshairEl.style.setProperty('--spread', spread + 'px'); }
   vm.visible = !scoped;
 
   // viewmodel: kick + bob; moves to the centre while aiming, lowers while sprinting
@@ -1365,7 +1422,8 @@ function updateCamera(nowT, dt) {
   );
   vm.rotation.set(vmKick * 0.9 - sprintBlend * 0.3, sprintBlend * 0.6, 0);
 }
-let aimBlend = 0, sprintBlend = 0;
+let aimBlend = 0, sprintBlend = 0, shownSpread = -1;
+const crosshairEl = document.getElementById('crosshair');
 
 function frame() {
   requestAnimationFrame(frame);
@@ -1379,6 +1437,11 @@ function frame() {
     updateRemotes(nowT);
     updateEffects(nowT);
 
+    if (matchEndsAt) {
+      const left = Math.max(0, Math.ceil((matchEndsAt - nowT) / 1000));
+      const txt = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+      if ($('matchTimer').textContent !== txt) { $('matchTimer').textContent = txt; $('matchTimer').classList.toggle('low', left <= 30); }
+    }
     if (!alive && ui.death && deathUntil) {
       const left = Math.max(0, Math.ceil((deathUntil - nowT) / 1000));
       ui.respawnTimer.textContent = String(left);
@@ -1388,9 +1451,180 @@ function frame() {
       updateScoreboard();
     }
   }
-  composer.render();
+  if (useBloom) composer.render();
+  else renderer.render(scene, camera); // applies tone mapping + sRGB itself
+  updateStats(nowT);
 }
-frame();
+
+/* ------------------------------------------------------------ fps + ping */
+let frames = 0, statsAt = 0, fpsNow = 0, pingMs = 0, pingAt = 0;
+function updateStats(nowT) {
+  frames++;
+  if (playing && S.showPing && nowT - pingAt > 2000) { pingAt = nowT; send({ t: 'ping', c: nowT }); }
+  if (nowT - statsAt < 500) return; // text changes twice a second, not every frame
+  fpsNow = Math.round(frames * 1000 / (nowT - statsAt)); frames = 0; statsAt = nowT;
+  const parts = [];
+  if (S.showFps) parts.push(fpsNow + ' FPS');
+  if (S.showPing && playing) parts.push(pingMs + ' ms');
+  $('stats').textContent = parts.join('  ·  ');
+}
+
+/* ---------------------------------------------------------- settings menu */
+// rows: [path, type, label, ...]. range: min, max, step, format. select: [[value, label]]. note: shown under the row
+const SETTINGS_TABS = {
+  controls: [
+    ['sens', 'range', 'Mouse sensitivity', 0.1, 5, 0.01],
+    ['adsSens', 'range', 'Aim-down-sights sensitivity (×)', 0.2, 2, 0.05],
+    ['scopeSens', 'range', 'Sniper scope sensitivity (×)', 0.2, 2, 0.05],
+    ['invertY', 'check', 'Invert mouse up/down'],
+    ['crouchToggle', 'check', 'Crouch: toggle (off = hold the key)'],
+    ['aimToggle', 'check', 'Aim: toggle (off = hold right mouse)'],
+  ],
+  crosshair: [
+    ['ch.color', 'color', 'Color'],
+    ['ch.len', 'range', 'Line length', 0, 20, 1],
+    ['ch.thick', 'range', 'Line thickness', 1, 6, 1],
+    ['ch.gap', 'range', 'Center gap', 0, 20, 1],
+    ['ch.opacity', 'range', 'Opacity', 0.2, 1, 0.05],
+    ['ch.outline', 'check', 'Black outline'],
+    ['ch.dot', 'check', 'Center dot'],
+    ['ch.dynamic', 'check', 'Opens up while moving and firing'],
+  ],
+  video: [
+    ['quality', 'select', 'Graphics quality', [['low', 'Low (fastest)'], ['medium', 'Medium (laptops)'], ['high', 'High']], 'Low: no shadows. Medium: simple shadows, good on a MacBook. High: soft shadows and glow.'],
+    ['scale', 'range', 'Render resolution', 0.5, 1, 0.05, (v) => Math.round(v * 100) + '%'],
+    ['fov', 'range', 'Field of view', 70, 110, 1, (v) => v + '°'],
+    ['aa', 'check', 'Anti-aliasing (smooth edges)', 'Applies after reloading the game.'],
+    ['showFps', 'check', 'Show FPS counter'],
+    ['showPing', 'check', 'Show ping'],
+  ],
+  audio: [
+    ['vol.master', 'range', 'Master volume', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
+    ['vol.guns', 'range', 'Gunshots', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
+    ['vol.ui', 'range', 'Hit, kill and alert sounds', 0, 1, 0.05, (v) => Math.round(v * 100) + '%'],
+    ['hitSound', 'check', 'Play a sound when you hit someone'],
+  ],
+};
+const BIND_LABELS = {
+  forward: 'Move forward', back: 'Move back', left: 'Move left', right: 'Move right', jump: 'Jump', sprint: 'Sprint',
+  crouch: 'Crouch / slide', prone: 'Prone', leanL: 'Lean left', leanR: 'Lean right', reload: 'Reload',
+  slot1: 'Primary gun', slot2: 'Secondary gun', buy: 'Buy menu', scores: 'Scoreboard', chat: 'Chat', mute: 'Mute',
+};
+const getPath = (path) => path.split('.').reduce((o, k) => o[k], S);
+function setSetting(path, v) {
+  const keysOf = path.split('.'), last = keysOf.pop();
+  keysOf.reduce((o, k) => o[k], S)[last] = v;
+  saveSettings();
+  applySettings();
+}
+function applySettings() {
+  applyGraphics();
+  BASE_FOV = S.fov;
+  if (masterGain) masterGain.gain.value = S.vol.master;
+  for (const el of [crosshairEl, $('crosshairPreview')]) {
+    if (!el) continue;
+    const c = S.ch;
+    el.style.setProperty('--len', c.len + 'px');
+    el.style.setProperty('--thick', c.thick + 'px');
+    el.style.setProperty('--gap', c.gap + 'px');
+    el.style.setProperty('--c', c.color);
+    el.style.setProperty('--op', c.opacity);
+    el.style.setProperty('--ol', c.outline ? '0 0 0 1px rgba(0,0,0,0.85)' : 'none');
+    el.style.setProperty('--dot', c.dot ? 'block' : 'none');
+  }
+  if (!S.showFps && !(S.showPing && playing)) $('stats').textContent = '';
+}
+
+const keyName = (code) => code.replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$|Right$/, (m) => ' ' + m[0]).replace('Space', 'Space');
+let settingsOpen = false, settingsTab = 'controls', binding = null;
+function renderSettings() {
+  document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === settingsTab));
+  const body = $('setBody');
+  body.innerHTML = '';
+  if (settingsTab === 'crosshair') {
+    body.insertAdjacentHTML('beforeend', '<div id="chPreview"><div id="crosshairPreview" class="crossPrev"><i></i><i></i><i></i><i></i><b></b></div></div>');
+  }
+  for (const [path, type, label, ...rest] of SETTINGS_TABS[settingsTab]) {
+    const row = document.createElement('label');
+    row.className = 'setRow';
+    const name = document.createElement('span'); name.textContent = label;
+    const out = document.createElement('output');
+    let input;
+    const v = getPath(path);
+    if (type === 'range') {
+      const [min, max, step, fmt = (x) => x.toFixed(step < 1 ? 2 : 0)] = rest;
+      input = Object.assign(document.createElement('input'), { type: 'range', min, max, step, value: v });
+      out.textContent = fmt(v);
+      input.addEventListener('input', () => { const n = Number(input.value); out.textContent = fmt(n); setSetting(path, n); });
+    } else if (type === 'check') {
+      input = Object.assign(document.createElement('input'), { type: 'checkbox', checked: v });
+      input.addEventListener('change', () => setSetting(path, input.checked));
+    } else if (type === 'color') {
+      input = Object.assign(document.createElement('input'), { type: 'color', value: v });
+      input.addEventListener('input', () => setSetting(path, input.value));
+    } else {
+      input = document.createElement('select');
+      for (const [val, l] of rest[0]) input.append(new Option(l, val, false, val === v));
+      input.addEventListener('change', () => setSetting(path, input.value));
+    }
+    row.append(name, input, out);
+    const note = type === 'check' ? rest[0] : type === 'select' ? rest[1] : null;
+    if (note) { const n = document.createElement('div'); n.className = 'note'; n.textContent = note; row.append(n); }
+    body.append(row);
+  }
+  if (settingsTab === 'controls') {
+    body.insertAdjacentHTML('beforeend', '<div class="setHead">KEY BINDINGS — click, then press a key (Esc cancels)</div>');
+    for (const act of Object.keys(BIND_LABELS)) {
+      const row = document.createElement('div');
+      row.className = 'setRow';
+      const name = document.createElement('span'); name.textContent = BIND_LABELS[act];
+      const btn = document.createElement('button');
+      btn.className = 'bindBtn' + (binding === act ? ' wait' : '');
+      btn.textContent = binding === act ? 'Press a key…' : keyName(S.binds[act]);
+      btn.addEventListener('click', () => { binding = act; renderSettings(); });
+      row.append(name, btn, document.createElement('output'));
+      body.append(row);
+    }
+  }
+  applySettings();
+}
+// a key pressed while binding goes to the bind, never to the game (capture phase, stopped here)
+window.addEventListener('keydown', (e) => {
+  if (!binding) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (e.code !== 'Escape') {
+    const other = actionOf(e.code);
+    if (other && other !== binding) S.binds[other] = S.binds[binding]; // swap: no key does two things
+    S.binds[binding] = e.code;
+    saveSettings();
+  }
+  binding = null;
+  renderSettings();
+}, true);
+function openSettings() {
+  settingsOpen = true; binding = null;
+  keys = {}; firing = false;
+  $('settings').classList.remove('hidden');
+  if (locked) document.exitPointerLock();
+  renderSettings();
+}
+function closeSettings() {
+  settingsOpen = false; binding = null;
+  document.activeElement?.blur(); // a focused slider/checkbox would swallow the next Esc
+  $('settings').classList.add('hidden');
+}
+document.querySelectorAll('.settingsBtn').forEach((b) => b.addEventListener('click', openSettings));
+document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => { settingsTab = b.dataset.tab; binding = null; renderSettings(); }));
+$('setClose').addEventListener('click', closeSettings);
+$('setReset').addEventListener('click', () => {
+  if (settingsTab === 'controls') { Object.assign(S, { sens: 1, adsSens: 1, scopeSens: 1, invertY: false, crouchToggle: true, aimToggle: false }); S.binds = { ...DEFAULT_BINDS }; }
+  if (settingsTab === 'crosshair') S.ch = { ...DEFAULTS.ch };
+  if (settingsTab === 'video') Object.assign(S, { quality: DEFAULTS.quality, scale: 1, aa: true, fov: DEFAULTS.fov, showFps: false, showPing: false });
+  if (settingsTab === 'audio') { S.vol = { ...DEFAULTS.vol }; S.hitSound = true; }
+  saveSettings();
+  renderSettings();
+});
+applySettings();
 
 /* ------------------------------------------------------------------- menu */
 // invite link: the server reports its public tunnel URL (npm run online) or its Wi-Fi address; ?room= adds the code
@@ -1424,22 +1658,67 @@ function fillSelect(sel, items) { // items: [value, label]; rebuilt only when th
   sel.dataset.key = key;
   sel.innerHTML = items.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join('');
 }
+// top-down picture of a map (walls + obstacles), drawn once per map
+const mapPics = [];
+function mapPicture(m, i) {
+  if (mapPics[i]) return mapPics[i];
+  const c = document.createElement('canvas');
+  c.width = c.height = 120;
+  const g = c.getContext('2d'), k = 120 / (m.half * 2);
+  g.fillStyle = m.ground; g.fillRect(0, 0, 120, 120);
+  for (const b of m.boxes) {
+    g.fillStyle = b.h >= 4 ? '#2a2f36' : '#4a525c';
+    g.fillRect((b.x - b.w / 2 + m.half) * k, (b.z - b.d / 2 + m.half) * k, Math.max(1, b.w * k), Math.max(1, b.d * k));
+  }
+  g.strokeStyle = '#1b1f24'; g.lineWidth = 3; g.strokeRect(0, 0, 120, 120);
+  return (mapPics[i] = c.toDataURL());
+}
+const OPT_LABEL = {
+  setMax: (v) => v + ' players', setTime: (v) => (v ? v + ' min' : 'No limit'),
+  setMoney: (v) => '$' + v, setRespawn: (v) => v + ' s',
+};
 function renderLobby(m) {
   lobbyState = m;
   const st = m.settings, isHost = m.host === m.you, tdm = st.mode === 'tdm';
   const me = m.players.find((p) => p.i === m.you);
   $('roomCode').textContent = m.code;
   showInvite(); refreshInvite();
-  fillSelect($('setMap'), m.maps.map((n, i) => [i, n]));
   fillSelect($('setKtw'), m.ktws.map((k) => [k, k]));
-  fillSelect($('setBots'), Array.from({ length: m.maxBots + 1 }, (_, i) => [i, i]));
+  fillSelect($('setBots'), Array.from({ length: st.maxPlayers }, (_, i) => [i, i]));
   fillSelect($('setSkill'), m.skills.map((k) => [k, k[0].toUpperCase() + k.slice(1)]));
-  $('setMap').value = st.map; $('setMode').value = st.mode; $('setKtw').value = st.ktw;
+  const opts = { setMax: 'maxPlayers', setTime: 'time', setMoney: 'money', setRespawn: 'respawn' };
+  for (const [id, key] of Object.entries(opts)) {
+    // a default that isn't in the list (test env override) still shows
+    const list = m.options[key].includes(st[key]) ? m.options[key] : [st[key], ...m.options[key]];
+    fillSelect($(id), list.map((v) => [v, OPT_LABEL[id](v)]));
+    $(id).value = st[key];
+  }
+  $('setMode').value = st.mode; $('setKtw').value = st.ktw;
   $('setBots').value = st.bots; $('setSkill').value = st.skill;
-  // a kills-to-win default that isn't in the list (env override) still shows
   if ($('setKtw').value !== String(st.ktw)) { fillSelect($('setKtw'), [[st.ktw, st.ktw], ...m.ktws.map((k) => [k, k])]); $('setKtw').value = st.ktw; }
-  document.querySelectorAll('#lobbySettings select').forEach((s) => { s.disabled = !isHost; });
+  $('setFF').checked = st.ff; $('setPrivate').checked = st.private; $('setVote').checked = st.vote;
+  $('setFF').closest('label').classList.toggle('hidden', !tdm);
+  document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => { s.disabled = !isHost; });
   $('hostNote').textContent = isHost ? '(you are host)' : '(host decides)';
+
+  // map cards: vote (everyone) or pick (host only)
+  const votes = m.maps.map((_, i) => m.players.filter((p) => p.vote === i).length);
+  $('mapNote').textContent = st.vote ? '— click to vote; most votes wins, a tie keeps the highlighted map' : isHost ? '— click to choose' : '— the host chooses';
+  $('mapCards').innerHTML = '';
+  m.maps.forEach((mp, i) => {
+    const card = document.createElement('button');
+    card.className = 'mapCard' + (i === st.map ? ' picked' : '') + (me && me.vote === i && st.vote ? ' mine' : '');
+    card.disabled = !st.vote && !isHost;
+    const img = new Image(); img.src = mapPicture(mp, i); img.alt = mp.name + ' layout from above';
+    const name = document.createElement('div'); name.textContent = mp.name + ' ';
+    const size = document.createElement('span'); size.className = 'dim'; size.textContent = mp.half * 2 + ' × ' + mp.half * 2 + ' m';
+    name.append(size);
+    card.append(img, name);
+    if (st.vote && votes[i]) { const v = document.createElement('span'); v.className = 'votes'; v.textContent = votes[i] + (votes[i] > 1 ? ' votes' : ' vote'); card.append(v); }
+    card.addEventListener('click', () => send(st.vote ? { t: 'vote', map: i } : { t: 'settings', map: i }));
+    $('mapCards').append(card);
+  });
+
   $('lobbyPlayers').innerHTML = m.players.map((p) =>
     `<li><span class="${p.ready ? 'ok' : 'wait'}">${p.ready ? '✔' : '…'}</span> ` +
     `<span class="${tdm ? 'team' + p.side : ''}">${escapeHtml(p.n)}</span>` +
@@ -1452,10 +1731,37 @@ function renderLobby(m) {
   $('startBtn').classList.toggle('hidden', !isHost);
 }
 const sendSettings = () => send({
-  t: 'settings', map: Number($('setMap').value), mode: $('setMode').value,
+  t: 'settings', mode: $('setMode').value,
   ktw: Number($('setKtw').value), bots: Number($('setBots').value), skill: $('setSkill').value,
+  maxPlayers: Number($('setMax').value), time: Number($('setTime').value), money: Number($('setMoney').value),
+  respawn: Number($('setRespawn').value), ff: $('setFF').checked, private: $('setPrivate').checked, vote: $('setVote').checked,
 });
-document.querySelectorAll('#lobbySettings select').forEach((s) => s.addEventListener('change', sendSettings));
+document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => s.addEventListener('change', sendSettings));
+
+/* ------------------------------------------------------------ room browser */
+// public rooms on this server, refreshed every 3 s while the main menu is on screen
+async function refreshRooms() {
+  if (ui.menu.classList.contains('hidden')) return;
+  let list;
+  try { list = await (await fetch('/api/rooms', { cache: 'no-store' })).json(); } catch { return; }
+  const box = $('roomList');
+  box.innerHTML = '';
+  if (!list.length) { box.textContent = 'No open rooms yet — create one!'; return; }
+  for (const r of list) {
+    const row = document.createElement('div'); row.className = 'roomRow';
+    const info = document.createElement('span');
+    info.textContent = `${r.host}'s room · ${r.map} · ${r.mode === 'tdm' ? 'Teams' : 'FFA'} · ${r.players}/${r.max}${r.phase === 'playing' ? ' · in match' : ''}`;
+    const btn = document.createElement('button');
+    btn.textContent = r.players >= r.max ? 'Full' : 'Join';
+    btn.disabled = r.players >= r.max;
+    btn.addEventListener('click', () => { ui.codeInput.value = r.code; ui.join.click(); });
+    row.append(info, btn);
+    box.append(row);
+  }
+}
+setInterval(refreshRooms, 3000);
+refreshRooms();
+
 $('readyBtn').addEventListener('click', () => {
   const me = lobbyState && lobbyState.players.find((p) => p.i === lobbyState.you);
   send({ t: 'ready', on: !(me && me.ready) });
@@ -1542,3 +1848,6 @@ if (/Electron/.test(navigator.userAgent)) {
   });
   $('linkInput').addEventListener('keydown', (e) => { if (e.code === 'Enter') $('linkBtn').click(); });
 }
+
+// start drawing once every part of the file has loaded
+requestAnimationFrame(frame);

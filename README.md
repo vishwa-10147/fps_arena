@@ -20,6 +20,16 @@ Then open the printed URL:
 - **Friends on your Wi-Fi/LAN:** the `Network:` URL shown at startup (e.g. `http://192.168.50.171:3000`)
   - If they can't connect, allow Node.js through the Windows Defender firewall prompt (or add an inbound rule for TCP port 3000).
 
+## Settings
+
+**Settings** (start screen or the `Esc` pause menu), saved per browser:
+
+- **Controls:** mouse sensitivity, separate aim and sniper-scope sensitivity, invert Y, toggle or hold for crouch and aim, and key bindings for every action (pressing a key that's already in use swaps the two).
+- **Crosshair:** colour, length, thickness, gap, opacity, outline, center dot, and whether it opens up while moving and firing. Live preview.
+- **Video:** graphics quality (Low / Medium / High), render resolution, field of view, anti-aliasing, FPS counter and ping.
+  The default is **Medium**: simple shadows, no glow, and at most one rendered pixel per screen point, so it runs well on laptops and MacBooks. Low turns shadows off. High adds soft shadows and glow.
+- **Audio:** master, gunshot, and hit/kill sound volumes, and a hit-sound switch.
+
 ## Desktop app (Windows and Mac)
 
 The same game also runs as a desktop app. It hosts its own server, so opening it is all it takes to create a room.
@@ -44,7 +54,10 @@ and everyone else loads the game from that server, so all players always run the
 ## Rooms and lobby
 
 - **Create room** gives you a 4-letter code. Friends type it and press **Join room**, or open your invite link (it fills in the code).
-- In the lobby the host picks the map, mode (free-for-all / team deathmatch), kills to win, number of bots and bot skill.
+- **Open rooms** on the start screen lists public rooms on the server; click **Join**. Private rooms are left out and can only be joined by code.
+- In the lobby the host picks the mode (free-for-all / team deathmatch), kills to win, bots and bot skill, max players,
+  time limit, start money, respawn time, friendly fire (team mode) and private.
+- Maps show as cards with a top-down picture. With **Players vote for the map** on, everyone clicks a card to vote and the most votes wins (a tie keeps the highlighted map); otherwise the host picks.
 - Everyone presses **Ready**. The match starts when all players are ready, or when the host presses **Start now**.
 - In team deathmatch you pick Red or Blue, bots balance the teams, and there is no friendly fire.
 - Chat in the lobby, or press `Enter` during a match.
@@ -74,6 +87,7 @@ and everyone else loads the game from that server, so all players always run the
 | `R` | Reload (uses spare ammo) |
 | `Tab` (hold) | Scoreboard |
 | `Enter` | Chat |
+| | All keys can be changed in **Settings → Controls** |
 | `Esc` | Pause menu: resume, invite friends, exit |
 | `[` `]` / `M` | Mouse sensitivity / mute |
 
@@ -132,4 +146,4 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams and match end (38 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (48 checks).

@@ -71,13 +71,17 @@ body.playing .overlay { cursor: default; }
 /* --------------------------------------------------------------------- HUD */
 #hud { position: fixed; inset: 0; z-index: 10; pointer-events: none; }
 
-#crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
-#crosshair i { position: absolute; background: #fff; box-shadow: 0 0 3px rgba(0,0,0,0.9); }
-#crosshair i:nth-child(1) { left: -1px; top: -11px; width: 2px; height: 7px; }
-#crosshair i:nth-child(2) { left: -1px; top: 4px;  width: 2px; height: 7px; }
-#crosshair i:nth-child(3) { left: -11px; top: -1px; width: 7px; height: 2px; }
-#crosshair i:nth-child(4) { left: 4px;  top: -1px; width: 7px; height: 2px; }
-#crosshair b  { position: absolute; left: -1px; top: -1px; width: 2px; height: 2px; background: #fff; }
+/* crosshair: sizes/colour come from the settings menu (CSS variables set by client.js) */
+#crosshair, .crossPrev { position: absolute; left: 50%; top: 50%; width: 0; height: 0;
+  --len: 7px; --thick: 2px; --gap: 4px; --spread: 0px; --c: #fff; --ol: 0 0 0 1px rgba(0,0,0,0.85); --dot: none; --op: 1; opacity: var(--op); }
+#crosshair i, .crossPrev i { position: absolute; background: var(--c); box-shadow: var(--ol); }
+#crosshair i:nth-child(1), .crossPrev i:nth-child(1), #crosshair i:nth-child(2), .crossPrev i:nth-child(2) { width: var(--thick); height: var(--len); left: calc(var(--thick) / -2); }
+#crosshair i:nth-child(3), .crossPrev i:nth-child(3), #crosshair i:nth-child(4), .crossPrev i:nth-child(4) { height: var(--thick); width: var(--len); top: calc(var(--thick) / -2); }
+#crosshair i:nth-child(1), .crossPrev i:nth-child(1) { top: calc(-1 * (var(--gap) + var(--spread) + var(--len))); }
+#crosshair i:nth-child(2), .crossPrev i:nth-child(2) { top: calc(var(--gap) + var(--spread)); }
+#crosshair i:nth-child(3), .crossPrev i:nth-child(3) { left: calc(-1 * (var(--gap) + var(--spread) + var(--len))); }
+#crosshair i:nth-child(4), .crossPrev i:nth-child(4) { left: calc(var(--gap) + var(--spread)); }
+#crosshair b, .crossPrev b { position: absolute; display: var(--dot); width: var(--thick); height: var(--thick); left: calc(var(--thick) / -2); top: calc(var(--thick) / -2); background: var(--c); box-shadow: var(--ol); }
 
 #hitmarker { position: absolute; left: 50%; top: 50%; opacity: 0; transition: opacity 0.18s ease-out; }
 #hitmarker.show { opacity: 1; transition: none; }
@@ -217,3 +221,53 @@ body.playing .overlay { cursor: default; }
 #chat .chatInput { pointer-events: auto; background: rgba(0,0,0,0.55); }
 @keyframes chatFade { 0%, 80% { opacity: 1; } 100% { opacity: 0; } }
 #linkRow .field { flex: 1; width: auto; letter-spacing: 0; text-transform: none; font-size: 13px; }
+
+/* settings menu */
+#settings { z-index: 31; }
+#settings .panel { width: min(720px, 96vw); max-height: 92vh; display: flex; flex-direction: column; text-align: left; }
+#settings h2 { text-align: center; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid rgba(255,255,255,0.12); margin: 6px 0 12px; }
+.tabs button { flex: 1; padding: 10px; background: none; border: none; border-bottom: 3px solid transparent; color: #9fb0c0;
+  font: 700 13px "Segoe UI", sans-serif; letter-spacing: 2px; cursor: pointer; }
+.tabs button.on { color: #ffb340; border-bottom-color: #ffb340; }
+.tabBody { overflow-y: auto; padding-right: 6px; flex: 1; }
+.setRow { display: grid; grid-template-columns: 1fr 210px 52px; align-items: center; gap: 10px; padding: 7px 4px; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 14px; color: #d5dee6; }
+.setRow input[type=range] { width: 100%; accent-color: #ffb340; }
+.setRow input[type=checkbox] { width: 18px; height: 18px; accent-color: #ffb340; justify-self: start; }
+.setRow input[type=color] { width: 60px; height: 26px; border: none; background: none; justify-self: start; }
+.setRow select { padding: 5px; background: #1d232a; color: #e8edf2; border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; }
+.setRow output { color: #9fb0c0; font-size: 12px; text-align: right; }
+.setRow .note { grid-column: 1 / -1; font-size: 12px; color: #8fa0b0; margin-top: -4px; }
+.setHead { margin: 16px 0 4px; font-size: 12px; letter-spacing: 2px; color: #aab4be; }
+.bindBtn { padding: 6px; background: rgba(255,255,255,0.06); color: #e8edf2; border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; cursor: pointer; font: 600 13px "Segoe UI", sans-serif; }
+.bindBtn.wait { border-color: #ffb340; color: #ffb340; }
+#chPreview { height: 120px; margin-bottom: 10px; border-radius: 8px; position: relative;
+  background: linear-gradient(180deg, #6f8fb3 0%, #a9bccf 55%, #6c7961 55%, #5d6a52 100%); }
+#chPreview #crosshairPreview { position: absolute; left: 50%; top: 50%; }
+.setFoot { display: flex; gap: 10px; margin-top: 12px; }
+.setFoot .menuBtn { margin: 0; }
+#stats { position: fixed; top: 52px; left: 50%; transform: translateX(-50%); z-index: 40; font: 600 12px Consolas, monospace; color: #c8f7c5; text-shadow: 0 1px 2px #000; pointer-events: none; }
+
+/* lobby map cards, match options, room browser, match timer */
+.lobbyPanel { width: min(780px, 96vw); max-height: 94vh; overflow-y: auto; }
+#lobbySettings label.chk input { width: 18px; height: 18px; accent-color: #ffb340; }
+.mapHead { text-align: left; font-size: 13px; letter-spacing: 2px; color: #aab4be; margin: 14px 0 8px; }
+#mapCards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.mapCard { position: relative; padding: 6px; background: rgba(255,255,255,0.05); border: 2px solid transparent; border-radius: 10px;
+  color: #e8edf2; font: 600 13px "Segoe UI", sans-serif; cursor: pointer; text-align: left; }
+.mapCard:disabled { cursor: default; }
+.mapCard img { display: block; width: 100%; aspect-ratio: 1; border-radius: 6px; image-rendering: pixelated; }
+.mapCard .dim { font-weight: 400; font-size: 12px; }
+.mapCard.picked { border-color: #ffb340; }
+.mapCard.mine { box-shadow: 0 0 0 2px #7dff8a inset; }
+.mapCard .votes { position: absolute; top: 10px; right: 10px; padding: 2px 8px; border-radius: 10px; background: rgba(0,0,0,0.7); color: #ffb340; font-size: 12px; }
+#roomBrowser { margin-top: 16px; text-align: left; }
+#roomBrowser h3 { font-size: 12px; letter-spacing: 2px; color: #aab4be; margin: 0 0 6px; }
+#roomList { max-height: 150px; overflow-y: auto; font-size: 13px; }
+.roomRow { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 6px; background: rgba(255,255,255,0.04); margin-bottom: 5px; }
+.roomRow span { flex: 1; }
+.roomRow button { padding: 5px 12px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.08); color: #e8edf2; cursor: pointer; }
+.roomRow button:disabled { opacity: 0.4; cursor: default; }
+#matchTimer { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 4px 14px; border-radius: 8px;
+  background: rgba(0,0,0,0.45); font: 700 18px Consolas, monospace; color: #e8edf2; }
+#matchTimer.low { color: #ff6b5a; }

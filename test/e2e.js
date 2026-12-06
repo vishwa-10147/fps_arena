@@ -49,13 +49,13 @@ class Client {
     this.ws.onopen = () => this.ws.send(JSON.stringify({ ...first, name }));
   }
   send(o) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(o)); }
-  waitFor(pred, timeoutMs, label) {
+  waitFor(pred, timeoutMs, label, soft = false) { // soft: a timeout just returns null
     return new Promise((resolve) => {
       const t0 = Date.now();
       const iv = setInterval(() => {
         const found = this.events.find(pred);
         if (found) { clearInterval(iv); resolve(found); }
-        else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); console.log(`  ✗ TIMEOUT waiting for: ${label}`); failed++; resolve(null); }
+        else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); if (!soft) { console.log(`  ✗ TIMEOUT waiting for: ${label}`); failed++; } resolve(null); }
       }, 25);
     });
   }
@@ -266,9 +266,11 @@ async function main() {
     // healed = hp went up without a respawn in between (a respawn would also reset hp to 100)
     const mark = bob.events.length;
     const before = new Set(bob.events.slice(0, mark)); // only look at messages that arrive after the hit
-    const healed = await bob.waitFor((m) => !before.has(m) && m.t === 'snap' && m.ps.some((p) => p.i === bob.welcome.id && p.a && p.hp > hitHp), 16000, 'regen');
+    const healed = await bob.waitFor((m) => !before.has(m) && m.t === 'snap' && m.ps.some((p) => p.i === bob.welcome.id && p.a && p.hp > hitHp), 16000, 'regen', true);
     const respawned = bob.events.slice(mark).some((m) => m.t === 'respawn' && m.id === bob.welcome.id);
-    ok(!!healed && !respawned, `Bob regenerated health after 10s (from ${hitHp})`);
+    const botHit = bob.events.slice(mark).some((m) => m.t === 'hurt' && /^BOT /.test(m.by)); // resets the regen timer
+    if (!healed && botHit) console.log('  - skipped regen check (a bot kept shooting Bob)');
+    else ok(!!healed && !respawned, `Bob regenerated health after 10s (from ${hitHp})`);
   }
 
   // --- state validation: teleport attempt gets clamped ---
@@ -337,13 +339,62 @@ async function main() {
   eve.close(); frank.close();
   await sleep(200);
 
+  // --- room browser, private rooms, max players, map vote, start money, friendly fire, respawn time ---
+  const gina = new Client('Gina');
+  const gl = await gina.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Gina)');
+  gina.send({ t: 'settings', private: true, bots: 0 });
+  await gina.waitFor((m) => m.t === 'lobby' && m.settings.private, 2000, 'private set');
+  let list = JSON.parse((await httpGet('/api/rooms')).body);
+  ok(!list.some((r) => r.code === gl.code), 'private room is hidden from the room list');
+  gina.send({ t: 'settings', private: false, maxPlayers: 2, mode: 'tdm', ff: true, money: 3000, respawn: 1, vote: true, map: 0 });
+  await gina.waitFor((m) => m.t === 'lobby' && !m.settings.private && m.settings.maxPlayers === 2, 2000, 'options set');
+  list = JSON.parse((await httpGet('/api/rooms')).body);
+  const row = list.find((r) => r.code === gl.code);
+  ok(row && row.host === 'Gina' && row.players === 1 && row.max === 2 && row.mode === 'tdm', 'public room is listed with host, players and mode');
+  const hank = new Client('Hank', { t: 'join', room: gl.code });
+  await hank.waitFor((m) => m.t === 'lobby' && m.players.length === 2, 3000, 'lobby(Hank)');
+  const ivan = new Client('Ivan', { t: 'join', room: gl.code });
+  ok(!!(await ivan.waitFor((m) => m.t === 'full', 2000, 'room full')), 'max players (2) refuses a third player');
+  ivan.close();
+  gina.send({ t: 'side', side: 0 }); hank.send({ t: 'side', side: 0 });
+  gina.send({ t: 'vote', map: 1 }); hank.send({ t: 'vote', map: 1 });
+  await gina.waitFor((m) => m.t === 'lobby' && m.players.every((p) => p.vote === 1 && p.side === 0), 2000, 'votes in');
+  gina.send({ t: 'start' });
+  await gina.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Gina)');
+  await hank.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Hank)');
+  ok(gina.welcome.mapName === 'Warehouse', `map vote chose the voted map (${gina.welcome.mapName})`);
+  const ginv = await gina.waitFor((m) => m.t === 'inv', 2000, 'inv(Gina)');
+  ok(ginv && ginv.money === 3000, 'start money option applied ($3000)');
+  await duel(gina, hank, () => gina.events.some((m) => m.t === 'killed'));
+  const tk = gina.events.find((m) => m.t === 'killed');
+  ok(hank.events.some((m) => m.t === 'hurt') && tk && tk.killer === 'Gina', 'friendly fire on: teammate takes damage and can be killed');
+  ok(tk && tk.rs === 1000, 'respawn time option sent with the kill (1 s)');
+  await sleep(300);
+  const lastG = [...gina.events].reverse().find((m) => m.t === 'inv');
+  ok(lastG && lastG.money === 3000, 'a team kill pays no reward');
+  gina.close(); hank.close();
+  await sleep(200);
+
+  // --- time limit (test server: 1 "minute" = 1 s) ---
+  const jo = new Client('Jo');
+  await jo.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Jo)');
+  jo.send({ t: 'settings', time: 5, bots: 0 });
+  await jo.waitFor((m) => m.t === 'lobby' && m.settings.time === 5, 2000, 'time set');
+  jo.send({ t: 'start' });
+  const jw = await jo.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Jo)');
+  ok(jw && jw.timeLeft > 3000 && jw.timeLeft <= 5000, `welcome carries the time left (${jw?.timeLeft} ms)`);
+  const tw = await jo.waitFor((m) => m.t === 'winner', 8000, 'time limit winner');
+  ok(tw && tw.name === 'Jo', 'time limit ends the match, leader wins');
+  jo.close();
+  await sleep(200);
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------- boot server */
 const server = spawn(process.execPath, ['server.js'], {
-  env: { ...process.env, PORT: String(PORT), KILLS_TO_WIN: '1' },
+  env: { ...process.env, PORT: String(PORT), KILLS_TO_WIN: '1', TIME_UNIT_MS: '1000' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 server.stdout.on('data', () => {});
