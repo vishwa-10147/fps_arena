@@ -1700,7 +1700,7 @@ const CAR_LOOK = (() => {
   const body = mergeGeometries([box(2, 0.55, 3.9, 0, 0.65, 0), box(1.9, 0.3, 1.1, 0, 1.05, -1.35), box(1.9, 0.35, 0.5, 0, 1.05, 1.75)]);
   const frame = mergeGeometries([
     box(0.1, 1, 0.1, -0.85, 1.4, 0.35), box(0.1, 1, 0.1, 0.85, 1.4, 0.35), box(1.8, 0.1, 0.1, 0, 1.9, 0.35),
-    ...SEAT_OFF.map(([x, z]) => box(0.6, 0.5, 0.6, x, 1.05, z + 0.1)), box(1.6, 0.5, 0.08, 0, 1.25, -0.85), // seats, dashboard
+    ...SEAT_OFF.map(([x, z]) => box(0.6, 0.5, 0.6, x, 1.05, z + 0.1)), box(1.6, 0.25, 0.08, 0, 1.08, -0.85), // seats, a low dashboard so the driver shows from the front
   ]);
   const wheel = new THREE.CylinderGeometry(0.45, 0.45, 0.35, 14).rotateZ(Math.PI / 2);
   return { body, frame, wheel, dark, paint };
@@ -1737,7 +1737,7 @@ function syncCars(msg) {
 }
 // a seat's spot in the world
 const seatPos = (car, seat) => {
-  const [lx, lz] = SEAT_OFF[seat] || [0, 0], c = Math.cos(car.yaw), s = Math.sin(car.yaw);
+  const [lx, lz] = (CARCFG.seatOff || SEAT_OFF)[seat] || [0, 0], c = Math.cos(car.yaw), s = Math.sin(car.yaw);
   return [car.x + lx * c + lz * s, car.z - lx * s + lz * c];
 };
 function updateCarMeshes(nowT) {

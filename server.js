@@ -95,7 +95,14 @@ const HEALS = {
 const BOOST_RATE = 2;
 // cars (battle royale): open-top buggies. Driver steers; passengers ride along and can shoot.
 // shortcut: cars aren't solid to players or bullets (only to the map), fine for open-tops; add car boxes to traceBullet/collide for closed cars
-const CAR = { max: 24, r: 1.3, seats: 4, enter: 3.2, runOver: 7, runOverMult: 5, seatY: 0.35 };
+// seated players use the crouch hitboxes lifted by seatY, so head and chest stand clear of the car; seatOff = seat x, z in the car (front is -z)
+const CAR = { max: 24, r: 1.3, seats: 4, enter: 3.2, runOver: 7, runOverMult: 5, seatY: 0.6,
+  seatOff: [[-0.45, -0.2], [0.45, -0.2], [-0.45, 0.9], [0.45, 0.9]] };
+// where a seat is in the world: hitboxes sit exactly where other players see the rider
+function seatAt(car, seat) {
+  const [lx, lz] = CAR.seatOff[seat], c = Math.cos(car.yaw), s = Math.sin(car.yaw);
+  return [car.x + lx * c + lz * s, car.z - lx * s + lz * c];
+}
 const noHeals = () => ({ medkit: 0, drink: 0, pills: 0 });
 const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
 const MAX_PEN_WALLS = 2;
@@ -582,7 +589,7 @@ function enterCar(pl, id) {
   if (seat < 0) return send(pl.ws, { t: 'buyfail', why: 'Car is full' });
   car.seats[seat] = pl.id;
   pl.car = id; pl.seat = seat;
-  pl.x = car.x; pl.z = car.z; pl.y = CAR.seatY; pl.lean = 0;
+  [pl.x, pl.z] = seatAt(car, seat); pl.y = CAR.seatY; pl.lean = 0; pl.stance = 'crouch';
   pl.reloadUntil = 0;
   if (pl.ws) send(pl.ws, { t: 'seat', car: id, seat, x: car.x, z: car.z, yaw: car.yaw });
 }
@@ -619,7 +626,7 @@ function carState(pl, m, dt) {
     car.lastDriveAt = now();
     if (Number.isFinite(Number(m.cy))) car.yaw = Number(m.cy);
   }
-  pl.x = car.x; pl.z = car.z; pl.y = CAR.seatY; pl.lean = 0;
+  [pl.x, pl.z] = seatAt(car, pl.seat); pl.y = CAR.seatY; pl.lean = 0;
   pl.yaw = Number(m.yaw) || 0;
   pl.pitch = clamp(Number(m.pitch) || 0, -1.55, 1.55);
   pl.stance = 'crouch'; // seated: about crouch height
@@ -629,7 +636,7 @@ function updateCars(room, t) {
   for (const car of room.cars.values()) {
     if (t - car.lastDriveAt > 300) car.speed = 0; // no driver input: it has stopped
     const driver = room.players.get(car.seats[0]);
-    for (const id of car.seats) { const p = id && room.players.get(id); if (p) { p.x = car.x; p.z = car.z; } }
+    car.seats.forEach((id, i) => { const p = id && room.players.get(id); if (p) [p.x, p.z] = seatAt(car, i); });
     if (!driver || car.speed < CAR.runOver) continue;
     for (const p of room.players.values()) {
       if (!p.alive || p.car || p.protectedUntil > t || (!room.settings.ff && !foes(driver, p))) continue;

@@ -131,7 +131,7 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (77 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (79 checks).
 
 ## Credits
 
