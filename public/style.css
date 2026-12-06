@@ -220,7 +220,6 @@ body.playing .overlay { cursor: default; }
 #chat.open .chatLog div { animation: none; }
 #chat .chatInput { pointer-events: auto; background: rgba(0,0,0,0.55); }
 @keyframes chatFade { 0%, 80% { opacity: 1; } 100% { opacity: 0; } }
-#linkRow .field { flex: 1; width: auto; letter-spacing: 0; text-transform: none; font-size: 13px; }
 
 /* settings menu */
 #settings { z-index: 31; }
@@ -271,3 +270,6 @@ body.playing .overlay { cursor: default; }
 #matchTimer { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 4px 14px; border-radius: 8px;
   background: rgba(0,0,0,0.45); font: 700 18px Consolas, monospace; color: #e8edf2; }
 #matchTimer.low { color: #ff6b5a; }
+#protectTag { display: none; position: absolute; top: 30%; left: 50%; transform: translateX(-50%); padding: 4px 12px; border-radius: 6px;
+  background: rgba(90,182,255,0.25); color: #bfe2ff; font: 700 13px "Segoe UI", sans-serif; letter-spacing: 1px; }
+#hud.protected #protectTag { display: block; }
