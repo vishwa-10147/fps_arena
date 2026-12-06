@@ -97,10 +97,17 @@ function generateBrMap(seed = 47) {
     if (free(x, z, 2, 2, 1)) spawns.push([x, z]);
   }
 
+  // cars park in the open; made last so everything above keeps the same layout for this seed
+  const carSpots = [];
+  for (let i = 0; i < 14; i++) {
+    const at = place(5, 5, 3);
+    if (at) carSpots.push([at[0], at[1], +(r() * Math.PI * 2).toFixed(2)]);
+  }
+
   return {
     name: 'Outlands', half: HALF, wallH: 5, br: true,
     theme: { ground: ['#7c8b58', '#72824f'], wall: 0x8f8a7c, skyTop: 0x4a8fd6, haze: 0xc6d3c2, fog: [70, 210] },
-    spawns, boxes, roofs, lootSpots,
+    spawns, boxes, roofs, lootSpots, carSpots,
   };
 }
 

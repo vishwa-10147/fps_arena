@@ -599,12 +599,13 @@ function remoteMuzzle(r, yawv) {
 }
 
 function onSnapshot(msg) {
+  if (msg.cars) syncCars(msg);
   const seen = new Set();
   for (const s of msg.ps) {
     seen.add(s.i);
     let r = players.get(s.i);
     if (!r) { r = createRemote(s); players.set(s.i, r); }
-    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm;
+    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm; r.car = s.v || null; r.seat = s.st;
     if (r.isMe) ui.hud.classList.toggle('protected', !!s.sp);
     else if (r.prot !== !!s.sp) { r.prot = !!s.sp; setProtectedLook(r, r.prot); }
     if (r.isMe) {
@@ -658,6 +659,13 @@ function updateRemotes(nowT) {
     m.position.set(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f);
     m.rotation.y = lerpAngle(a.yaw, b.yaw, f);
     r.head.rotation.x = a.pitch + (b.pitch - a.pitch) * f;
+    const car = r.car && cars.get(r.car);
+    if (car) { // seated: ride along in the seat, facing the way the car faces
+      const [sx, sz] = seatPos(car, r.seat);
+      m.position.set(sx, CARCFG.seatY, sz);
+      m.rotation.y = car.yaw;
+      continue;
+    }
     if (r.anim && r.mesh.visible) animateSoldier(r, nowT);
   }
 }
@@ -910,11 +918,16 @@ window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') toggleBag(false);
       if (act === 'heal' && !e.repeat) heal();
     } else if (alive && !e.repeat) {
-      if (act === 'interact' && nearLoot) send({ t: 'pickup', id: nearLoot.id });
+      if (act === 'interact') {
+        if (myCar) send({ t: 'car' }); // get out
+        else if (nearCar) send({ t: 'car', id: nearCar.id });
+        else if (nearLoot) send({ t: 'pickup', id: nearLoot.id });
+      }
       if (act === 'heal') heal();
       if (act === 'reload') startReload();
       if (act === 'slot1') switchSlot(0);
       if (act === 'slot2') switchSlot(1);
+      if (myCar && (act === 'crouch' || act === 'prone')) return void (keys[e.code] = true); // seated
       if (act === 'crouch') {
         if (sprinting && performance.now() >= slideReadyAt) startSlide();
         else setStance(S.crouchToggle && stance === 'crouch' ? 'stand' : 'crouch');
@@ -954,6 +967,7 @@ window.addEventListener('contextmenu', (e) => { if (playing) e.preventDefault();
 window.addEventListener('mousedown', (e) => {
   if (!playing || !alive || menuOpen() || isPaused() || chatOpen) return;
   if (!locked) { lockPointer(); if (!noLock) return; }
+  if (myCar && mySeat === 0) return; // hands on the wheel
   if (e.button === 2) { aiming = S.aimToggle ? !aiming : true; return; }
   if (e.button !== 0) return;
   firing = true;
@@ -1329,6 +1343,8 @@ function onMessage(m) {
       armor = 0; helmet = false; refills = 0;
       ATTACH = m.attach || {}; PICKUP_RANGE = m.pickupRange || 2.6; BAG_SLOTS = m.bagSlots || 8; HEALS = m.heals || {}; BOOST_RATE = m.boostRate || 2; att = [{}, {}]; bag = []; heals = {}; boost = 0; helm = 0;
       resetLoot(m.loot);
+      if (m.car) CARCFG = m.car;
+      resetCars(m.cars);
       buildWorld(m);
       const me = m.players.find((p) => p.i === myId);
       if (me) { px = me.x; py = me.y; pz = me.z; yaw = me.w; pitch = me.h; }
@@ -1356,6 +1372,7 @@ function onMessage(m) {
     }
     case 'inv': if (WEAPONS.pistol) applyInv(m); break; // the join-time copy can arrive before welcome; welcome is followed by another
     case 'buyfail': banner(m.why.toUpperCase(), 1200); break;
+    case 'seat': onSeat(m); break;
     case 'lootAdd': m.items.forEach(addLootItem); lootAt = 0; break;
     case 'lootDel': removeLootItem(m.id); lootAt = 0; break;
     case 'full':
@@ -1421,7 +1438,7 @@ function onMessage(m) {
       const killerIsMe = false; // killer is a name; shown as-is unless it matches me
       killfeedAdd(m.killer, victimName, m.head, m.killer === (players.get(myId)?.name || ''), victimIsMe, WEAPONS[m.w]?.name);
       if (victimIsMe) {
-        alive = false; firing = false; aiming = false;
+        alive = false; firing = false; aiming = false; myCar = null; mySeat = -1;
         toggleBuy(false); toggleBag(false);
         deathUntil = m.rs ? performance.now() + m.rs : 0; // 0: no respawn (battle royale elimination; 'placed' follows)
         ui.killerLine.textContent = 'Killed by ' + m.killer + (m.head ? ' (headshot)' : '');
@@ -1443,7 +1460,7 @@ function onMessage(m) {
         px = m.x; py = m.y; pz = m.z;
         yaw = Math.atan2(m.x, m.z); pitch = 0; // face the map centre, same as the server
         hp = m.hp; reloading = false;
-        alive = true; outOfMatch = false;
+        alive = true; outOfMatch = false; myCar = null; mySeat = -1;
         slots = [null, null]; // fresh loadout: the inv that follows refills every magazine
         resetMotion();
         ui.reloadTip.classList.remove('on');
@@ -1471,6 +1488,7 @@ function resetMotion() {
 }
 
 function updateSelf(dt, nowT) {
+  if (myCar) return updateInCar(dt, nowT);
   // input → wished direction
   const f = (held('forward') ? 1 : 0) - (held('back') ? 1 : 0);
   const s = (held('right') ? 1 : 0) - (held('left') ? 1 : 0);
@@ -1604,6 +1622,9 @@ function updateCamera(nowT, dt) {
     -0.46 - aimBlend * 0.22 + vmKick
   );
   vm.rotation.set(vmKick * 0.9 - sprintBlend * 0.3, sprintBlend * 0.6, 0);
+  const driving = alive && !!myCar && mySeat === 0;
+  ui.hud.classList.toggle('driving', driving);
+  if (driving) { updateChaseCam(dt); vm.visible = false; }
 }
 let aimBlend = 0, sprintBlend = 0, shownSpread = -1;
 const crosshairEl = document.getElementById('crosshair'), scopeDot = document.getElementById('scopeDot');
@@ -1616,6 +1637,7 @@ function frame() {
 
   if (playing && alive) updateSelf(dt, nowT);
   if (playing) {
+    if (cars.size) updateCarMeshes(nowT);
     updateCamera(nowT, dt);
     updateRemotes(nowT);
     updateEffects(nowT);
@@ -1663,6 +1685,137 @@ function setBrHud(on) {
   $('moneyWrap').classList.toggle('hidden', on);
   if (!on) { $('zoneWarn').classList.add('hidden'); ui.hud.classList.remove('outside'); zoneWall.visible = zoneNext.visible = false; }
 }
+/* ------------------------------------------------------------ battle royale cars */
+// open-top buggies built from boxes. The driver's car moves here (the server checks it); others follow snapshots.
+let CARCFG = { max: 24, r: 1.3, seats: 4, enter: 3.2, seatY: 0.35 };
+let myCar = null, mySeat = -1, carSpeed = 0, carYaw = 0, nearCar = null;
+const cars = new Map(); // id -> { id, mesh, buf, x, z, yaw, occ: [player ids by seat] }
+const carGroup = new THREE.Group();
+scene.add(carGroup);
+const SEAT_OFF = [[-0.45, -0.2], [0.45, -0.2], [-0.45, 0.9], [0.45, 0.9]]; // x, z in the car; the front is -z
+const CAR_LOOK = (() => {
+  const box = (w, h, d, x, y, z) => new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+  const dark = new THREE.MeshStandardMaterial({ color: 0x1d2126, roughness: 0.8 });
+  const paint = [0xc0392b, 0x2e86c1, 0xd4ac0d, 0x239b56, 0xe67e22, 0x7d3c98].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.5, metalness: 0.2 }));
+  const body = mergeGeometries([box(2, 0.55, 3.9, 0, 0.65, 0), box(1.9, 0.3, 1.1, 0, 1.05, -1.35), box(1.9, 0.35, 0.5, 0, 1.05, 1.75)]);
+  const frame = mergeGeometries([
+    box(0.1, 1, 0.1, -0.85, 1.4, 0.35), box(0.1, 1, 0.1, 0.85, 1.4, 0.35), box(1.8, 0.1, 0.1, 0, 1.9, 0.35),
+    ...SEAT_OFF.map(([x, z]) => box(0.6, 0.5, 0.6, x, 1.05, z + 0.1)), box(1.6, 0.25, 0.08, 0, 1.08, -0.85), // seats, a low dashboard so the driver shows from the front
+  ]);
+  const wheel = new THREE.CylinderGeometry(0.45, 0.45, 0.35, 14).rotateZ(Math.PI / 2);
+  return { body, frame, wheel, dark, paint };
+})();
+function makeCar(c) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(CAR_LOOK.body, CAR_LOOK.paint[c.i % CAR_LOOK.paint.length]);
+  body.castShadow = body.receiveShadow = true;
+  g.add(body, new THREE.Mesh(CAR_LOOK.frame, CAR_LOOK.dark));
+  for (const [x, z] of [[-1.05, -1.3], [1.05, -1.3], [-1.05, 1.3], [1.05, 1.3]]) {
+    const w = new THREE.Mesh(CAR_LOOK.wheel, CAR_LOOK.dark);
+    w.position.set(x, 0.45, z);
+    g.add(w);
+  }
+  g.position.set(c.x, 0, c.z);
+  g.rotation.y = c.y;
+  carGroup.add(g);
+  return { id: c.i, mesh: g, buf: [], x: c.x, z: c.z, yaw: c.y, occ: [] };
+}
+function resetCars(list) {
+  carGroup.clear(); cars.clear();
+  myCar = null; mySeat = -1; nearCar = null;
+  for (const c of list || []) cars.set(c.i, makeCar(c));
+}
+function syncCars(msg) {
+  const t = performance.now();
+  for (const c of msg.cars) {
+    const car = cars.get(c.i) || (cars.set(c.i, makeCar(c)), cars.get(c.i));
+    car.buf.push({ t, x: c.x, z: c.z, yaw: c.y });
+    if (car.buf.length > 30) car.buf.shift();
+    car.occ = [];
+  }
+  for (const s of msg.ps) if (s.v && cars.get(s.v)) cars.get(s.v).occ[s.st] = s.i;
+}
+// a seat's spot in the world
+const seatPos = (car, seat) => {
+  const [lx, lz] = (CARCFG.seatOff || SEAT_OFF)[seat] || [0, 0], c = Math.cos(car.yaw), s = Math.sin(car.yaw);
+  return [car.x + lx * c + lz * s, car.z - lx * s + lz * c];
+};
+function updateCarMeshes(nowT) {
+  const rt = nowT - INTERP_DELAY;
+  for (const car of cars.values()) {
+    if (car.id === myCar && mySeat === 0) { car.x = px; car.z = pz; car.yaw = carYaw; }
+    else if (car.buf.length) {
+      const buf = car.buf;
+      let a = buf[0], b = buf[buf.length - 1];
+      for (let i = 0; i < buf.length - 1; i++) if (buf[i].t <= rt && buf[i + 1].t >= rt) { a = buf[i]; b = buf[i + 1]; break; }
+      const f = b.t - a.t > 1 ? clamp((rt - a.t) / (b.t - a.t), 0, 1) : 1;
+      car.x = a.x + (b.x - a.x) * f; car.z = a.z + (b.z - a.z) * f; car.yaw = lerpAngle(a.yaw, b.yaw, f);
+    }
+    car.mesh.position.set(car.x, 0, car.z);
+    car.mesh.rotation.y = car.yaw;
+    if (car.id === myCar && mySeat > 0) [px, pz] = seatPos(car, mySeat); // riding: you go where the car goes
+  }
+}
+// arcade handling: W/S throttle and brake/reverse, A/D steer (more at speed), Space handbrake, bounce off walls
+function driveCar(dt) {
+  const f = (held('forward') ? 1 : 0) - (held('back') ? 1 : 0), s = (held('right') ? 1 : 0) - (held('left') ? 1 : 0);
+  const max = CARCFG.max;
+  if (f > 0) carSpeed = Math.min(max, carSpeed + (carSpeed < 0 ? 20 : 9) * dt);
+  else if (f < 0) carSpeed = Math.max(-max * 0.35, carSpeed - (carSpeed > 0 ? 20 : 6) * dt);
+  else carSpeed -= Math.sign(carSpeed) * Math.min(Math.abs(carSpeed), (3 + Math.abs(carSpeed) * 0.15) * dt);
+  if (held('jump')) carSpeed -= Math.sign(carSpeed) * Math.min(Math.abs(carSpeed), 25 * dt);
+  carYaw -= s * dt * 1.9 * clamp(carSpeed / 7, -1, 1);
+  const nx = px - Math.sin(carYaw) * carSpeed * dt, nz = pz - Math.cos(carYaw) * carSpeed * dt;
+  const [cx, cz] = collide(nx, nz, CARCFG.r);
+  if (Math.abs(cx - nx) + Math.abs(cz - nz) > 0.01) { if (Math.abs(carSpeed) > 6) shake = Math.min(0.5, shake + 0.3); carSpeed *= -0.3; }
+  px = cx; pz = cz;
+}
+// in a seat: drive (seat 0) or ride; passengers can still aim and shoot
+function updateInCar(dt, nowT) {
+  if (mySeat === 0) driveCar(dt);
+  py = CARCFG.seatY;
+  eyeH += (STANCES.crouch.eye - eyeH) * Math.min(1, dt * 10);
+  lean = 0; sprinting = false;
+  yaw += ((keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0)) * 2.4 * S.sens * dt;
+  pitch = clamp(pitch + ((keys.ArrowUp ? 1 : 0) - (keys.ArrowDown ? 1 : 0)) * 1.8 * S.sens * dt, -1.52, 1.52);
+  if (nowT - lastShot > wp().fireMs * 1.2) { const rk = Math.exp(-dt * 7); recoilP *= rk; recoilY *= rk; }
+  if (reloading && nowT >= reloadEnd) finishReload();
+  if (firing && mySeat !== 0) tryShoot(nowT);
+  if (nowT - lastStateSent >= 50) {
+    lastStateSent = nowT;
+    send({ t: 'state', x: Math.round(px * 100) / 100, y: CARCFG.seatY, z: Math.round(pz * 100) / 100,
+      yaw: Math.round((yaw + recoilY) * 1000) / 1000, pitch: Math.round((pitch + recoilP) * 1000) / 1000, stance: 'crouch', lean: 0,
+      cy: Math.round(carYaw * 1000) / 1000 });
+  }
+}
+function onSeat(m) {
+  vx = vz = vy = 0;
+  if (m.car) {
+    myCar = m.car; mySeat = m.seat;
+    px = m.x; pz = m.z; py = CARCFG.seatY;
+    carYaw = m.yaw; carSpeed = 0;
+    stance = 'crouch'; aiming = false; firing = false;
+    if (reloading) { reloading = false; ui.reloadTip.classList.remove('on'); } // the server cancels it too
+    if (mySeat === 0) { yaw = m.yaw; pitch = -0.1; }
+    sfxBlip(180, 0.2, 0.2, 'sawtooth');
+  } else {
+    myCar = null; mySeat = -1;
+    px = m.x; pz = m.z; py = 0; onGround = true;
+    stance = 'stand';
+  }
+  lootAt = 0;
+}
+// driver: a camera that follows behind the car
+const chaseCam = new THREE.Vector3(), chaseWant = new THREE.Vector3();
+function updateChaseCam(dt) {
+  const bx = Math.sin(carYaw), bz = Math.cos(carYaw);
+  const want = chaseWant.set(px + bx * 7, 3.4, pz + bz * 7);
+  if (chaseCam.distanceTo(want) > 20) chaseCam.copy(want);
+  chaseCam.lerp(want, Math.min(1, dt * 6));
+  camera.position.copy(chaseCam);
+  camera.lookAt(px - bx * 4, 1.2, pz - bz * 4);
+}
+
 /* ------------------------------------------------------ battle royale loot */
 // what's on the ground (the server's list): drawn as small coloured boxes, F picks up the nearest
 let PICKUP_RANGE = 2.6, BAG_SLOTS = 8, nearLoot = null, lootAt = 0, bagSig = '';
@@ -1695,11 +1848,20 @@ function updateLoot(nowT) {
   if (nowT - lootAt < 150) return; // a few times a second is plenty
   lootAt = nowT;
   for (const it of loot.values()) it.mesh.visible = Math.abs(it.x - px) < LOOT_DRAW && Math.abs(it.z - pz) < LOOT_DRAW;
-  const near = alive ? lootNear() : [];
+  const near = alive && !myCar ? lootNear() : [];
   nearLoot = near[0] || null;
-  const tip = $('pickupTip');
-  tip.classList.toggle('hidden', !nearLoot || bagOpen);
-  if (nearLoot) tip.innerHTML = '<b>' + keyName(S.binds.interact) + '</b> ' + lootName(nearLoot.k) + (near.length > 1 ? ' <span class="dim">· ' + keyName(S.binds.scores) + ' bag (' + near.length + ' here)</span>' : '');
+  nearCar = null;
+  if (alive && !myCar) for (const c of cars.values()) {
+    const d = Math.hypot(c.x - px, c.z - pz);
+    if (d < CARCFG.enter + CARCFG.r - 0.5 && (!nearCar || d < Math.hypot(nearCar.x - px, nearCar.z - pz))) nearCar = c;
+  }
+  const tip = $('pickupTip'), F = '<b>' + keyName(S.binds.interact) + '</b> ';
+  tip.classList.toggle('hidden', !(nearLoot || nearCar || (myCar && alive)) || bagOpen);
+  if (myCar) tip.innerHTML = F + 'Get out' + (mySeat === 0 ? ' <span class="dim">· ' + Math.round(Math.abs(carSpeed) * 3.6) + ' km/h · W/S drive · A/D steer · Space brake</span>' : ' <span class="dim">· riding: you can shoot</span>');
+  else if (nearCar) {
+    const free = [0, 1, 2, 3].filter((i) => !nearCar.occ[i]);
+    tip.innerHTML = free.length ? F + (free[0] === 0 ? 'Drive' : 'Get in') : '<span class="dim">Car is full</span>';
+  } else if (nearLoot) tip.innerHTML = '<b>' + keyName(S.binds.interact) + '</b> ' + lootName(nearLoot.k) + (near.length > 1 ? ' <span class="dim">· ' + keyName(S.binds.scores) + ' bag (' + near.length + ' here)</span>' : '');
   const sig = near.map((it) => it.id).join();
   if (bagOpen && sig !== bagSig) renderBag();
 }
@@ -1811,6 +1973,11 @@ function drawMinimap() {
     g.lineWidth = 2;
     g.strokeStyle = '#4fa3ff'; g.beginPath(); g.arc((z.x + H) * k, (z.z + H) * k, z.r * k, 0, Math.PI * 2); g.stroke();
     if (z.st !== 'final') { g.strokeStyle = '#ffffff'; g.beginPath(); g.arc((z.nx + H) * k, (z.nz + H) * k, z.nr * k, 0, Math.PI * 2); g.stroke(); }
+  }
+  // cars: small light-blue blocks turned the way they face
+  g.fillStyle = '#9fd8ff';
+  for (const car of cars.values()) {
+    g.save(); g.translate((car.x + H) * k, (car.z + H) * k); g.rotate(-car.yaw); g.fillRect(-2, -3.5, 4, 7); g.restore();
   }
   // you: an arrow pointing where you look
   const mx = (px + H) * k, mz = (pz + H) * k;

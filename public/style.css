@@ -316,3 +316,6 @@ body.playing .overlay { cursor: default; }
   border: 2px solid rgba(20,24,28,0.75); box-shadow: 0 0 0 1px rgba(255,255,255,0.15), inset 0 0 30px rgba(0,0,0,0.35); pointer-events: none; }
 #scopeDot i { position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px 0 0 -2.5px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 6px #ff3b30; }
 #hud:has(#scopeDot:not(.hidden)) #crosshair { opacity: 0; }
+/* driving: no crosshair, the prompt sits low so it doesn't cover the car */
+#hud.driving #crosshair { display: none; }
+#hud.driving #pickupTip { top: auto; bottom: 96px; }

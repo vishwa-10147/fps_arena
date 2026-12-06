@@ -93,6 +93,16 @@ const HEALS = {
   pills:  { name: 'Painkillers',  icon: '💊', max: 3, boost: 60 },
 };
 const BOOST_RATE = 2;
+// cars (battle royale): open-top buggies. Driver steers; passengers ride along and can shoot.
+// shortcut: cars aren't solid to players or bullets (only to the map), fine for open-tops; add car boxes to traceBullet/collide for closed cars
+// seated players use the crouch hitboxes lifted by seatY, so head and chest stand clear of the car; seatOff = seat x, z in the car (front is -z)
+const CAR = { max: 24, r: 1.3, seats: 4, enter: 3.2, runOver: 7, runOverMult: 5, seatY: 0.6,
+  seatOff: [[-0.45, -0.2], [0.45, -0.2], [-0.45, 0.9], [0.45, 0.9]] };
+// where a seat is in the world: hitboxes sit exactly where other players see the rider
+function seatAt(car, seat) {
+  const [lx, lz] = CAR.seatOff[seat], c = Math.cos(car.yaw), s = Math.sin(car.yaw);
+  return [car.x + lx * c + lz * s, car.z - lx * s + lz * c];
+}
 const noHeals = () => ({ medkit: 0, drink: 0, pills: 0 });
 const ZONE_MULT = { chest: 1, stomach: 1.25, legs: 0.75 }; // head uses the weapon's own head damage
 const MAX_PEN_WALLS = 2;
@@ -325,7 +335,7 @@ function makePlayer(room, name, color, ws, isBot) {
     kills: 0, deaths: 0,
     lastShot: 0, lastStateAt: 0, respawnAt: 0, spawnedAt: 0, protectedUntil: 0,
     ammo: [0, 0], reserve: [0, 0], reloadUntil: 0, // server-side magazine + spare rounds per slot
-    att: [{}, {}], bag: [], heals: noHeals(), boost: 0, helmetHp: 0, lastHealAt: 0, // battle royale: attachments per gun slot, spare attachments, heal items, boost, helmet points
+    att: [{}, {}], bag: [], heals: noHeals(), boost: 0, helmetHp: 0, lastHealAt: 0, car: null, seat: -1, // battle royale: attachments per gun slot, spare attachments, heal items, boost, helmet points
     money: START_MONEY, slots: ['pistol', null], cur: 0, // two weapon slots; cur = held slot
     armor: 0, helmet: false, ammoRefills: 0,
     stance: 'stand', lean: 0, lastHurtAt: 0, nextRegenAt: 0,
@@ -370,6 +380,7 @@ function respawn(pl) {
   // bought guns and armor are lost on death
   pl.slots = ['pistol', null];
   pl.cur = 0;
+  leaveCar(pl, false);
   pl.armor = 0; pl.helmet = false; pl.helmetHp = 0;
   pl.att = [{}, {}]; pl.bag = []; pl.heals = noHeals(); pl.boost = 0;
   pl.protectedUntil = now() + SPAWN_PROTECT_MS;
@@ -561,6 +572,85 @@ function handleHeal(pl, k) {
   sendInv(pl);
 }
 
+/* ------------------------------------------------------------------- cars */
+let nextCarId = 1;
+function spawnCars(room) {
+  room.cars = new Map();
+  for (const [x, z, yaw] of room.map.carSpots || []) {
+    const id = nextCarId++;
+    room.cars.set(id, { id, x, z, yaw, seats: Array(CAR.seats).fill(null), speed: 0, lastDriveAt: 0, hitAt: new Map() });
+  }
+}
+const carsPayload = (room) => [...room.cars.values()].map((c) => ({ i: c.id, x: r2(c.x), z: r2(c.z), y: r3(c.yaw) }));
+function enterCar(pl, id) {
+  const car = pl.room.cars && pl.room.cars.get(id);
+  if (!pl.alive || !car || Math.hypot(car.x - pl.x, car.z - pl.z) > CAR.enter + CAR.r) return;
+  const seat = car.seats.indexOf(null); // the driver's seat first when it's free
+  if (seat < 0) return send(pl.ws, { t: 'buyfail', why: 'Car is full' });
+  car.seats[seat] = pl.id;
+  pl.car = id; pl.seat = seat;
+  [pl.x, pl.z] = seatAt(car, seat); pl.y = CAR.seatY; pl.lean = 0; pl.stance = 'crouch';
+  pl.reloadUntil = 0;
+  if (pl.ws) send(pl.ws, { t: 'seat', car: id, seat, x: car.x, z: car.z, yaw: car.yaw });
+}
+// out of the seat; place = step out beside the car (otherwise: death, respawn, leaving, match over)
+function leaveCar(pl, place) {
+  const car = pl.car && pl.room.cars && pl.room.cars.get(pl.car);
+  if (car) {
+    car.seats[pl.seat] = null;
+    if (pl.seat === 0) car.speed = 0;
+  }
+  const was = pl.car;
+  pl.car = null; pl.seat = -1;
+  if (!place || !car) return;
+  const side = Math.cos(car.yaw), sideZ = -Math.sin(car.yaw); // the car's right-hand side
+  [pl.x, pl.z] = collide(car.x + side * 2.2, car.z + sideZ * 2.2, P_RADIUS, pl.room.map);
+  pl.y = 0;
+  if (pl.ws && was) send(pl.ws, { t: 'seat', car: null, x: r2(pl.x), z: r2(pl.z) });
+}
+// a seated player's state: the driver moves the car (speed-checked, no driving through walls), everyone aims freely
+function carState(pl, m, dt) {
+  const car = pl.room.cars.get(pl.car), map = pl.room.map;
+  if (pl.seat === 0) {
+    const maxD = CAR.max * dt * 1.3 + 0.3;
+    let dx = (Number(m.x) || 0) - car.x, dz = (Number(m.z) || 0) - car.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > maxD) { dx *= maxD / dist; dz *= maxD / dist; }
+    const step = Math.hypot(dx, dz);
+    if (step > 1e-6) {
+      const hit = rayBoxes2D(map, car.x, car.z, dx / step, dz / step, step);
+      if (hit < step) { const s = Math.max(0, hit - 0.05) / step; dx *= s; dz *= s; }
+    }
+    [car.x, car.z] = collide(car.x + dx, car.z + dz, CAR.r, map);
+    car.speed = Math.hypot(dx, dz) / dt; // from where the server let it go, not from the client
+    car.lastDriveAt = now();
+    if (Number.isFinite(Number(m.cy))) car.yaw = Number(m.cy);
+  }
+  [pl.x, pl.z] = seatAt(car, pl.seat); pl.y = CAR.seatY; pl.lean = 0;
+  pl.yaw = Number(m.yaw) || 0;
+  pl.pitch = clamp(Number(m.pitch) || 0, -1.55, 1.55);
+  pl.stance = 'crouch'; // seated: about crouch height
+}
+// every tick: riders follow their car; a fast car runs over anyone in its way
+function updateCars(room, t) {
+  for (const car of room.cars.values()) {
+    if (t - car.lastDriveAt > 300) car.speed = 0; // no driver input: it has stopped
+    const driver = room.players.get(car.seats[0]);
+    car.seats.forEach((id, i) => { const p = id && room.players.get(id); if (p) [p.x, p.z] = seatAt(car, i); });
+    if (!driver || car.speed < CAR.runOver) continue;
+    for (const p of room.players.values()) {
+      if (!p.alive || p.car || p.protectedUntil > t || (!room.settings.ff && !foes(driver, p))) continue;
+      if (Math.hypot(p.x - car.x, p.z - car.z) > CAR.r + P_RADIUS + 0.2 || t - (car.hitAt.get(p.id) || 0) < 1000) continue;
+      car.hitAt.set(p.id, t);
+      const dmg = Math.round(car.speed * CAR.runOverMult);
+      p.hp -= dmg; p.lastHurtAt = t;
+      if (p.ws) send(p.ws, { t: 'hurt', dmg, hp: Math.max(0, Math.round(p.hp)), armor: Math.round(p.armor), helmet: p.helmet, helm: Math.round(p.helmetHp), by: driver.name, from: [r2(car.x), r2(car.z)] });
+      if (driver.ws) send(driver.ws, { t: 'hitc', part: 'chest' });
+      if (p.hp <= 0) kill(p, driver, false);
+    }
+  }
+}
+
 function handleBuy(pl, w) {
   if (!pl || !pl.alive || isBr(pl.room)) return; // battle royale: loot, no shop
   const gear = GEAR[w], wp = WEAPONS[w];
@@ -602,7 +692,7 @@ function startMatch(room) {
   room.phase = 'playing';
   room.map = isBr(room) ? BR_MAP : MAPS[st.map];
   room.endsAt = st.time && !isBr(room) ? now() + st.time * TIME_UNIT_MS : 0;
-  if (isBr(room)) { startZone(room); spawnLoot(room); } else room.loot = null;
+  if (isBr(room)) { startZone(room); spawnLoot(room); spawnCars(room); } else { room.loot = null; room.cars = null; }
   room.matchEnded = false;
   room.teamKills = [0, 0];
   for (const p of room.players.values()) {
@@ -631,6 +721,8 @@ function backToLobby(room) {
   room.phase = 'lobby';
   room.matchEnded = false;
   room.endsAt = 0;
+  for (const p of room.players.values()) leaveCar(p, false);
+  room.cars = null;
   sendLobby(room);
 }
 
@@ -665,6 +757,7 @@ function leaderName(room) {
 // cause: what to show as the killer when there's no player (the zone)
 function kill(victim, killer, head, cause = 'the arena') {
   const room = victim.room;
+  leaveCar(victim, false);
   victim.alive = false;
   victim.hp = 0;
   victim.deaths++;
@@ -864,7 +957,7 @@ function applyDamage(victim, dmg, part, wp) {
 
 // bot = true: bots keep their own ammo and aim, so the anti-cheat checks are skipped
 function handleShoot(pl, msg, bot = false) {
-  if (!pl || !pl.alive || pl.room.matchEnded) return;
+  if (!pl || !pl.alive || pl.room.matchEnded || pl.seat === 0) return; // the driver's hands are on the wheel
   const t = now();
   const wp = weaponOf(pl);
   if (t - pl.lastShot < wp.fireMs * 0.8) return; // 20% slack for network jitter
@@ -1144,7 +1237,7 @@ function snapshotPlayers(room) {
       w: r3(p.yaw), h: r3(p.pitch),
       hp: Math.round(p.hp), k: p.kills, d: p.deaths,
       a: p.alive ? 1 : 0, b: p.isBot ? 1 : 0,
-      g: p.slots[p.cur], s: p.stance, l: r2(p.lean), tm: p.team,
+      g: p.slots[p.cur], s: p.stance, l: r2(p.lean), tm: p.team, v: p.car || undefined, st: p.car ? p.seat : undefined,
     });
   }
   return out;
@@ -1244,6 +1337,7 @@ function sendWelcome(p) {
     timeLeft: room.endsAt ? Math.max(0, room.endsAt - now()) : 0,
     spectate: !p.alive,
     loot: room.loot ? [...room.loot.values()] : undefined,
+    cars: room.cars ? carsPayload(room) : undefined, car: room.cars ? CAR : undefined,
     attach: ATTACH, heals: HEALS, boostRate: BOOST_RATE, bagSlots: BAG_SLOTS, pickupRange: PICKUP_RANGE,
     team: p.team,
     weapons: WEAPONS,
@@ -1389,6 +1483,7 @@ wss.on('connection', (ws) => {
         if (t - pl.lastStateAt < 25) return; // cap state rate at 40 Hz (kills spam exploits)
         // soft anti-cheat: clamp per-update travel distance
         const dt = clamp(t - (pl.lastStateAt || t - TICK_MS), 10, 300) / 1000;
+        if (pl.car) { carState(pl, m, dt); pl.lastStateAt = t; break; }
         const maxD = MOVE_SPEED * dt * 1.6 + 0.15;
         let dx = (Number(m.x) || 0) - pl.x;
         let dz = (Number(m.z) || 0) - pl.z;
@@ -1434,6 +1529,10 @@ wss.on('connection', (ws) => {
       case 'drop':
         handleDrop(pl, m);
         break;
+      case 'car': // get in (id) or out (no id)
+        if (pl && pl.car) leaveCar(pl, true);
+        else if (pl) enterCar(pl, Number(m.id));
+        break;
       case 'heal':
         handleHeal(pl, m.k || 'medkit');
         break;
@@ -1451,6 +1550,7 @@ wss.on('connection', (ws) => {
     if (!pl) return;
     const room = pl.room;
     ws._player = null;
+    leaveCar(pl, false);
     room.players.delete(pl.id);
     const humans = humansOf(room);
     if (!humans.length) { // last human left: the room goes away
@@ -1511,7 +1611,8 @@ function tickRoom(room, t, dt) {
     }
   }
   updateBots(room, t, dt);
-  broadcast(room, { t: 'snap', ps: snapshotPlayers(room), zone: br ? zoneInfo(room) : undefined });
+  if (room.cars) updateCars(room, t);
+  broadcast(room, { t: 'snap', ps: snapshotPlayers(room), zone: br ? zoneInfo(room) : undefined, cars: room.cars ? carsPayload(room) : undefined });
 }
 
 function lanIps() {
