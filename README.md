@@ -46,6 +46,17 @@ npm run dist:mac   # build the Mac app (.dmg). Run this on a Mac: Apple only all
 - To join a friend, paste their invite link in the menu's **Join with invite link** field. **Game → Home** returns to your own server.
 - The builds aren't code-signed. Windows SmartScreen shows **More info → Run anyway**. On a Mac, right-click the app → **Open** the first time.
 
+### Releases (downloads for players)
+
+Players download the apps from the repo's **Releases** page. To publish a new version:
+
+```bash
+npm version patch          # 1.0.0 -> 1.0.1 (updates package.json and makes the tag)
+git push --follow-tags
+```
+
+The tag starts `.github/workflows/release.yml`. GitHub runs the tests, builds the Windows `.exe` on Windows and the Mac `.dmg` on a Mac, and publishes both on a new release.
+
 ### Cross-platform play
 
 Browser, Windows app and Mac app players can all join the same room. Whoever hosts runs the server (the desktop app or `npm start`),
