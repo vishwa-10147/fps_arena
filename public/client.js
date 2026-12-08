@@ -646,7 +646,8 @@ function createRemote(s) {
     body.material.visible = false; head.material.visible = false; helmet.visible = false;
   }
 
-  const tag = nameSprite(s.n, col);
+  const tag = nameSprite(s.n, mySquad !== null && s.sq === mySquad && s.i !== myId ? 0x5be37a : col);
+  if (mySquad !== null && s.sq === mySquad) { tag.material.depthTest = false; tag.renderOrder = 5; } // squadmates' names show through walls
   tag.position.y = 2.25;
   group.add(tag);
 
@@ -701,12 +702,13 @@ function onSnapshot(msg) {
     seen.add(s.i);
     let r = players.get(s.i);
     if (!r) { r = createRemote(s); players.set(s.i, r); }
-    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm; r.car = s.v || null; r.seat = s.st;
+    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm; r.sq = s.sq ?? null; r.car = s.v || null; r.seat = s.st; r.downed = !!s.dn; r.rv = s.rv;
     if (r.isMe) ui.hud.classList.toggle('protected', !!s.sp);
     else if (r.prot !== !!s.sp) { r.prot = !!s.sp; setProtectedLook(r, r.prot); }
     if (r.isMe) {
       // the server is the source of truth for our hp (damage + regen)
       if (alive && s.a && s.hp !== hp) { hp = s.hp; updateHealthUI(); }
+      if (alive && !!s.dn !== downed) setDowned(!!s.dn);
       continue;
     }
     setRemoteLook(r, s.s || 'stand', s.g || 'pistol');
@@ -1014,8 +1016,10 @@ window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') toggleBag(false);
       if (act === 'heal' && !e.repeat) heal();
     } else if (alive && !e.repeat) {
+      if (downed) return void (keys[e.code] = true); // down: crawl only
       if (act === 'interact') {
-        if (myCar) send({ t: 'car' }); // get out
+        if (nearMate) { reviving = nearMate.id; send({ t: 'revive', id: nearMate.id }); } // hold to revive
+        else if (myCar) send({ t: 'car' }); // get out
         else if (nearCar) send({ t: 'car', id: nearCar.id });
         else if (nearLoot) send({ t: 'pickup', id: nearLoot.id });
       }
@@ -1042,6 +1046,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   const act = actionOf(e.code);
   if (act === 'scores') { scoreboardOpen = false; syncScoreboard(); }
+  if (act === 'interact' && reviving) { reviving = null; send({ t: 'revive' }); } // let go: the revive stops
   if (act === 'crouch' && !S.crouchToggle && playing && stance === 'crouch') setStance('stand'); // hold-to-crouch
   keys[e.code] = false;
 });
@@ -1064,7 +1069,7 @@ window.addEventListener('contextmenu', (e) => { if (playing) e.preventDefault();
 window.addEventListener('mousedown', (e) => {
   if (!playing || !alive || menuOpen() || isPaused() || chatOpen) return;
   if (!locked) { lockPointer(); if (!noLock) return; }
-  if (myCar && mySeat === 0) return; // hands on the wheel
+  if ((myCar && mySeat === 0) || downed) return; // hands on the wheel / down: can't shoot
   if (e.button === 2) { aiming = S.aimToggle ? !aiming : true; return; }
   if (e.button !== 0) return;
   firing = true;
@@ -1190,6 +1195,7 @@ $('buyList').addEventListener('click', (e) => {
 $('buyClose').addEventListener('click', () => toggleBuy(false));
 
 function setStance(st) {
+  if (downed && st !== 'prone') return; // down: only a crawl
   stance = st;
   if (st !== 'stand') sprinting = false;
   if (st === 'prone') lean = 0;
@@ -1433,7 +1439,7 @@ function onMessage(m) {
   switch (m.t) {
     case 'welcome': {
       myId = m.id;
-      roomCode = m.code; matchMode = m.mode; showInvite();
+      roomCode = m.code; matchMode = m.mode; mySquad = m.squad ?? null; showInvite();
       matchEndsAt = m.timeLeft ? performance.now() + m.timeLeft : 0;
       $('matchTimer').classList.toggle('hidden', !matchEndsAt);
       ui.lobby.classList.add('hidden');
@@ -1464,7 +1470,7 @@ function onMessage(m) {
       audio();
       killsToWin = m.ktw;
       const side = m.team === 0 ? ' · you are RED' : m.team === 1 ? ' · you are BLUE' : '';
-      if (m.br) banner(m.spectate ? 'BATTLE ROYALE IN PROGRESS — YOU JOIN NEXT ROUND' : 'BATTLE ROYALE — STAY INSIDE THE BLUE ZONE', 4200);
+      if (m.br) banner(m.spectate ? 'BATTLE ROYALE IN PROGRESS — YOU JOIN NEXT ROUND' : (mySquad !== null ? 'SQUAD ' + (mySquad + 1) + ' — STICK TOGETHER, ' : 'BATTLE ROYALE — ') + 'STAY INSIDE THE BLUE ZONE', 4200);
       else banner(m.mapName.toUpperCase() + (m.mode === 'tdm' ? ' — TEAM DEATHMATCH' : ' — FREE-FOR-ALL') + side + ' · first to ' + m.ktw + ' · B to buy', 3200);
       if (m.spectate) showOut('Match in progress', 'You join the next round. Watching from above.');
       break;
@@ -1473,6 +1479,16 @@ function onMessage(m) {
     case 'buyfail': banner(m.why.toUpperCase(), 1200); break;
     case 'seat': onSeat(m); break;
     case 'boom': onBoom(m); break;
+    case 'knocked': {
+      const name = m.victim === myId ? 'You' : (players.get(m.victim)?.name || '?');
+      killfeedAdd(m.killer, name, m.head, m.killer === (players.get(myId)?.name || ''), m.victim === myId, 'knocked');
+      if (m.victim === myId) sfxHurt();
+      break;
+    }
+    case 'revived':
+      if (m.id === myId) banner('REVIVED BY ' + m.by.toUpperCase(), 1500);
+      else if (reviving === m.id) { reviving = null; banner('REVIVED ' + (players.get(m.id)?.name || '').toUpperCase(), 1500); }
+      break;
     case 'lootAdd': m.items.forEach(addLootItem); lootAt = 0; break;
     case 'lootDel': removeLootItem(m.id); lootAt = 0; break;
     case 'full':
@@ -1511,7 +1527,8 @@ function onMessage(m) {
       break;
     }
     case 'hitc': showHitmarker(m.part); break;
-    case 'placed': showOut('You placed #' + m.place + ' of ' + m.of, 'Watching from above until the round ends.'); break;
+    case 'placed': if (m.squadUp) showOut('You are out', 'Your squad is still fighting. Watching from above.');
+      else showOut((mySquad !== null ? 'Your squad placed #' : 'You placed #') + m.place + ' of ' + m.of, 'Watching from above until the round ends.'); break;
     case 'banner': banner(m.text, 3800); sfxBlip(660, 0.15, 0.3, 'sine'); break;
     case 'ammo': // the server rejected a shot: take its count (it's the one that counts)
       if (m.slot === cur && !reloading) { ammoBySlot[cur] = m.mag; reserveBySlot[cur] = m.reserve; updateWeaponUI(); }
@@ -1602,7 +1619,7 @@ function updateSelf(dt, nowT) {
   // sprint: Shift while moving forward and standing, not aiming/reloading
   const sliding = nowT < slideUntil;
   sprinting = !sliding && held('sprint') && f > 0 && stance === 'stand' && !aiming && onGround && !reloading;
-  const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1);
+  const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1) * (downed ? 0.65 : 1);
 
   // smooth acceleration toward the wished velocity (less control in the air; almost none mid-slide)
   const k = Math.min(1, dt * (sliding ? 1.2 : onGround ? ACCEL_GROUND : ACCEL_AIR));
@@ -1766,6 +1783,16 @@ function frame() {
 
 /* ----------------------------------------------------------- battle royale */
 let isBrMap = false, outOfMatch = false, zoneState = null, zoneAt = 0, brHudAt = 0;
+let mySquad = null; // battle royale duos/squads: my squad number, null when solo
+let downed = false, reviving = null, nearMate = null; // knocked down; whose revive I'm holding; a downed squadmate in reach
+const isMate = (r) => mySquad !== null && r.sq === mySquad && !r.isMe;
+function setDowned(on) {
+  downed = on;
+  $('downTag').classList.toggle('hidden', !on);
+  ui.hud.classList.toggle('downed', on);
+  if (on) { setStance('prone'); firing = false; aiming = false; reloading = false; ui.reloadTip.classList.remove('on'); toggleBag(false); banner('YOU ARE DOWN', 1500); }
+  else setStance('stand');
+}
 // the zone: a see-through blue wall where the safe circle ends, and a white ring where it's heading
 const zoneWall = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 96, 1, true),
   new THREE.MeshBasicMaterial({ color: 0x3f8cff, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }));
@@ -1784,6 +1811,7 @@ function updateZoneMesh() {
 function setBrHud(on) {
   for (const id of ['brBar', 'minimap']) $(id).classList.toggle('hidden', !on);
   $('moneyWrap').classList.toggle('hidden', on);
+  if (!on) $('squadHud').classList.add('hidden');
   if (!on) { $('zoneWarn').classList.add('hidden'); ui.hud.classList.remove('outside'); zoneWall.visible = zoneNext.visible = false; }
 }
 /* ------------------------------------------------------------ battle royale cars */
@@ -2045,9 +2073,16 @@ function updateLoot(nowT) {
     const d = Math.hypot(c.x - px, c.z - pz);
     if (d < CARCFG.enter + CARCFG.r - 0.5 && (!nearCar || d < Math.hypot(nearCar.x - px, nearCar.z - pz))) nearCar = c;
   }
+  nearMate = null;
+  if (alive && !downed && mySquad !== null) for (const r of players.values()) {
+    if (!isMate(r) || !r.alive || !r.downed) continue;
+    if (Math.hypot(r.mesh.position.x - px, r.mesh.position.z - pz) < 2.2) { nearMate = r; break; }
+  }
+  if (reviving && !nearMate) { reviving = null; send({ t: 'revive' }); } // walked off
   const tip = $('pickupTip'), F = '<b>' + keyName(S.binds.interact) + '</b> ';
-  tip.classList.toggle('hidden', !(nearLoot || nearCar || (myCar && alive)) || bagOpen);
-  if (myCar) tip.innerHTML = F + 'Get out' + (mySeat === 0 ? ' <span class="dim">· ' + Math.round(Math.abs(carSpeed) * 3.6) + ' km/h · W/S drive · A/D steer · Space brake</span>' : ' <span class="dim">· riding: you can shoot</span>');
+  tip.classList.toggle('hidden', !(nearMate || nearLoot || nearCar || (myCar && alive)) || bagOpen);
+  if (nearMate) tip.innerHTML = reviving ? 'Reviving ' + escapeHtml(nearMate.name) + '… ' + (nearMate.rv != null ? (nearMate.rv / 1000).toFixed(1) + ' s' : '') + ' <span class="dim">keep holding</span>' : F + 'Hold to revive ' + escapeHtml(nearMate.name);
+  else if (myCar) tip.innerHTML = F + 'Get out' + (mySeat === 0 ? ' <span class="dim">· ' + Math.round(Math.abs(carSpeed) * 3.6) + ' km/h · W/S drive · A/D steer · Space brake</span>' : ' <span class="dim">· riding: you can shoot</span>');
   else if (nearCar) {
     const free = [0, 1, 2, 3].filter((i) => !nearCar.occ[i]);
     tip.innerHTML = free.length ? F + (free[0] === 0 ? 'Drive' : 'Get in') : '<span class="dim">Car is full</span>';
@@ -2134,6 +2169,9 @@ function updateBrHud(nowT) {
   brHudAt = nowT;
   const z = zoneState, left = z.left - (nowT - zoneAt);
   $('brAlive').textContent = z.alive + ' ALIVE';
+  const mates = [...players.values()].filter(isMate);
+  $('squadHud').classList.toggle('hidden', !mates.length);
+  if (mates.length) $('squadHud').innerHTML = mates.map((r) => '<div class="mate' + (r.alive ? (r.downed ? ' down' : '') : ' out') + '"><span>' + escapeHtml(r.name) + (r.downed ? ' · DOWN' : '') + '</span><i><b style="width:' + (r.alive ? clamp(r.hp, 0, 100) : 0) + '%"></b></i></div>').join('');
   const b = boostNow();
   $('boostTrack').classList.toggle('hidden', b <= 0);
   $('boostBar').style.width = b + '%';
@@ -2167,6 +2205,9 @@ function drawMinimap() {
     g.strokeStyle = '#4fa3ff'; g.beginPath(); g.arc((z.x + H) * k, (z.z + H) * k, z.r * k, 0, Math.PI * 2); g.stroke();
     if (z.st !== 'final') { g.strokeStyle = '#ffffff'; g.beginPath(); g.arc((z.nx + H) * k, (z.nz + H) * k, z.nr * k, 0, Math.PI * 2); g.stroke(); }
   }
+  // squadmates: green dots (they're the only other players you always see)
+  g.fillStyle = '#5be37a';
+  for (const r of players.values()) if (isMate(r) && r.alive) { g.fillStyle = r.downed ? '#ff5a4a' : '#5be37a'; g.beginPath(); g.arc((r.mesh.position.x + H) * k, (r.mesh.position.z + H) * k, 3.5, 0, Math.PI * 2); g.fill(); }
   // cars: small light-blue blocks turned the way they face
   g.fillStyle = '#9fd8ff';
   for (const car of cars.values()) {
@@ -2413,6 +2454,7 @@ const OPT_LABEL = {
   setMax: (v) => v + ' players', setTime: (v) => (v ? v + ' min' : 'No limit'),
   setMoney: (v) => '$' + v, setRespawn: (v) => v + ' s',
 };
+const SQUAD_WORD = { 1: 'Solo', 2: 'Duos', 4: 'Squads' };
 function renderLobby(m) {
   lobbyState = m;
   const st = m.settings, isHost = m.host === m.you, tdm = st.mode === 'tdm';
@@ -2433,7 +2475,19 @@ function renderLobby(m) {
   $('setBots').value = st.bots; $('setSkill').value = st.skill;
   if ($('setKtw').value !== String(st.ktw)) { fillSelect($('setKtw'), [[st.ktw, st.ktw], ...m.ktws.map((k) => [k, k])]); $('setKtw').value = st.ktw; }
   $('setFF').checked = st.ff; $('setPrivate').checked = st.private; $('setVote').checked = st.vote; $('setBrRespawn').checked = st.brRespawn;
-  $('setFF').closest('label').classList.toggle('hidden', !tdm);
+  const squads = st.mode === 'br' && st.squad > 1;
+  $('setFF').closest('label').classList.toggle('hidden', !tdm && !squads);
+  $('setSquad').value = String(st.squad);
+  $('setSquad').closest('label').classList.toggle('hidden', st.mode !== 'br');
+  // squad picker: everyone picks a squad (or leaves it to the server)
+  $('squadPick').classList.toggle('hidden', !squads);
+  if (squads) {
+    const n = Math.ceil(st.maxPlayers / st.squad);
+    const btn = (i, label, members, full) => `<button class="squadBtn${me && (i === 'auto' ? me.squad === null : me.squad === i) ? ' on' : ''}" data-sq="${i}"${full && !(me && me.squad === i) ? ' disabled' : ''}>${label}<span class="dim">${members}</span></button>`;
+    $('squadPick').innerHTML = '<div class="dim">Pick a squad to play with your friends:</div>' +
+      btn('auto', 'Any squad', ' (the server picks)', false) +
+      Array.from({ length: n }, (_, i) => { const ps = m.players.filter((p) => p.squad === i); return btn(i, 'Squad ' + (i + 1), ps.length ? ' · ' + ps.map((p) => escapeHtml(p.n)).join(', ') : ' · empty', ps.length >= st.squad); }).join('');
+  }
   // battle royale has its own map and rules: hide what it doesn't use
   const br = st.mode === 'br';
   for (const id of ['setKtw', 'setTime', 'setMoney', 'setVote']) $(id).closest('label').classList.toggle('hidden', br);
@@ -2465,7 +2519,7 @@ function renderLobby(m) {
     `<li><span class="${p.ready ? 'ok' : 'wait'}">${p.ready ? '✔' : '…'}</span> ` +
     `<span class="${tdm ? 'team' + p.side : ''}">${escapeHtml(p.n)}</span>` +
     `${p.i === m.host ? ' ★' : ''}${p.i === m.you ? ' <span class="dim">(you)</span>' : ''}` +
-    `${tdm ? ` <span class="dim">· ${p.side ? 'BLUE' : 'RED'}</span>` : ''}</li>`
+    `${tdm ? ` <span class="dim">· ${p.side ? 'BLUE' : 'RED'}</span>` : ''}${squads && p.squad !== null ? ` <span class="dim">· squad ${p.squad + 1}</span>` : ''}</li>`
   ).join('');
   $('sideBtn').classList.toggle('hidden', !tdm);
   $('sideBtn').textContent = '⇄ Switch to ' + (me && me.side ? 'RED' : 'BLUE');
@@ -2477,7 +2531,7 @@ const sendSettings = () => send({
   ktw: Number($('setKtw').value), bots: Number($('setBots').value), skill: $('setSkill').value,
   maxPlayers: Number($('setMax').value), time: Number($('setTime').value), money: Number($('setMoney').value),
   respawn: Number($('setRespawn').value), ff: $('setFF').checked, private: $('setPrivate').checked, vote: $('setVote').checked,
-  brRespawn: $('setBrRespawn').checked,
+  brRespawn: $('setBrRespawn').checked, squad: Number($('setSquad').value),
 });
 document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => s.addEventListener('change', sendSettings));
 
@@ -2513,6 +2567,10 @@ $('startBtn').addEventListener('click', () => send({ t: 'start' }));
 $('sideBtn').addEventListener('click', () => {
   const me = lobbyState && lobbyState.players.find((p) => p.i === lobbyState.you);
   send({ t: 'side', side: me && me.side ? 0 : 1 });
+});
+$('squadPick').addEventListener('click', (e) => {
+  const b = e.target.closest('.squadBtn');
+  if (b) send({ t: 'squad', squad: b.dataset.sq === 'auto' ? null : Number(b.dataset.sq) });
 });
 $('leaveBtn').addEventListener('click', () => { leaving = true; ws?.close(); });
 

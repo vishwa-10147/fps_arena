@@ -459,8 +459,8 @@ async function main() {
   ok(closed, 'a client flooding the server is disconnected');
 
   // --- spawn protection: a second server with protection on (the main one runs with it off) ---
-  // zone 10x slower here: the loot and car checks walk a lot
-  const sp = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3124', SPAWN_PROTECT_MS: '1500', TIME_UNIT_MS: '600000' }, stdio: 'ignore' });
+  // zone 10x slower here, and every item plus a car next to each spawn (TEST_NEAR_SPAWN), so the loot and car checks walk only a few metres
+  const sp = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3124', SPAWN_PROTECT_MS: '1500', TIME_UNIT_MS: '600000', TEST_NEAR_SPAWN: '1' }, stdio: 'ignore' });
   for (let i = 0; i < 40; i++) { try { await new Promise((res, rej) => http.get('http://localhost:3124/', res).on('error', rej)); break; } catch { await sleep(150); } }
   const lia = new Client('Lia', { t: 'create' }, 3124);
   await lia.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Lia)');
@@ -502,7 +502,9 @@ async function main() {
     for (const it of near) {
       if (!(await walkTo(max, maxMe, it.x, it.z, 1.5, 12000))) continue;
       max.send({ t: 'pickup', id: it.id });
-      if (await max.waitFor((m) => m.t === 'lootDel' && m.id === it.id, 1500, '', true)) { await sleep(150); return it; }
+      const got = await max.waitFor((m) => m.t === 'lootDel' && m.id === it.id, 1500, '', true);
+      await walkTo(max, maxMe, from.x, from.z, 1.5, 12000); // back out the way we came, so we never end up stuck in a house
+      if (got) { await sleep(150); return it; }
     }
     console.log('  ✗ could not reach any ' + kinds); failed++;
     return null;
@@ -546,38 +548,40 @@ async function main() {
   // walk to the nearest car, trying the next one if the way is blocked
   let tcar = null;
   for (const c of byDist.slice(0, 6)) if (await walkTo(max, maxMe, c.x, c.z, 3)) { tcar = c; break; }
-  max.send({ t: 'car', id: tcar?.i });
-  const seated = await max.waitFor((m) => m.t === 'seat' && m.car === tcar?.i, 2000, 'got in the car');
-  ok(seated && seated.seat === 0, 'walked up to a car and got in the driver\'s seat');
-  await sleep(150);
-  const seatedMe = maxMe(), parkedCar = snapCar(tcar.i);
-  ok(seatedMe.y === mw.car.seatY && Math.hypot(seatedMe.x - parkedCar.x, seatedMe.z - parkedCar.z) > 0.3, 'a rider sits up in the seat, where others see them');
-  await duel(nia, max, () => max.events.some((m) => m.t === 'hurt' && m.by === 'Nia'), 40000);
-  ok(max.events.some((m) => m.t === 'hurt' && m.by === 'Nia'), 'someone in a car can be shot');
-  // drive ~20 m/s down the clearest direction: far faster than running, and the server lets it through
-  const carStart = snapCar(tcar.i);
-  const ang = [...Array(16).keys()].map((k) => k / 16 * Math.PI * 2)
-    .map((a) => [a, rayBoxes2D(mw.boxes, carStart.x, carStart.z, Math.sin(a), Math.cos(a), 40, mw.arena.half)]).sort((a, b) => b[1] - a[1])[0][0];
-  let dxp = carStart.x, dzp = carStart.z;
-  for (let i = 0; i < 12; i++) {
-    dxp += Math.sin(ang) * 1.1; dzp += Math.cos(ang) * 1.1;
-    max.send({ t: 'state', x: dxp, y: 0.35, z: dzp, yaw: 0, pitch: 0, cy: 0 });
-    await sleep(55);
+  if (!tcar) { console.log('  ✗ could not reach a car'); failed++; } else {
+    max.send({ t: 'car', id: tcar?.i });
+    const seated = await max.waitFor((m) => m.t === 'seat' && m.car === tcar?.i, 2000, 'got in the car');
+    ok(seated && seated.seat === 0, 'walked up to a car and got in the driver\'s seat');
+    await sleep(150);
+    const seatedMe = maxMe(), parkedCar = snapCar(tcar.i);
+    ok(seatedMe.y === mw.car.seatY && Math.hypot(seatedMe.x - parkedCar.x, seatedMe.z - parkedCar.z) > 0.3, 'a rider sits up in the seat, where others see them');
+    await duel(nia, max, () => max.events.some((m) => m.t === 'hurt' && m.by === 'Nia'), 40000);
+    ok(max.events.some((m) => m.t === 'hurt' && m.by === 'Nia'), 'someone in a car can be shot');
+    // drive ~20 m/s down the clearest direction: far faster than running, and the server lets it through
+    const carStart = snapCar(tcar.i);
+    const ang = [...Array(16).keys()].map((k) => k / 16 * Math.PI * 2)
+      .map((a) => [a, rayBoxes2D(mw.boxes, carStart.x, carStart.z, Math.sin(a), Math.cos(a), 40, mw.arena.half)]).sort((a, b) => b[1] - a[1])[0][0];
+    let dxp = carStart.x, dzp = carStart.z;
+    for (let i = 0; i < 12; i++) {
+      dxp += Math.sin(ang) * 1.1; dzp += Math.cos(ang) * 1.1;
+      max.send({ t: 'state', x: dxp, y: 0.35, z: dzp, yaw: 0, pitch: 0, cy: 0 });
+      await sleep(55);
+    }
+    await sleep(150);
+    const driven = Math.hypot(snapCar(tcar.i).x - carStart.x, snapCar(tcar.i).z - carStart.z);
+    ok(driven > 9, `driving is much faster than running (${driven.toFixed(1)} m in 0.7 s)`);
+    ok(Math.hypot(maxMe().x - snapCar(tcar.i).x, maxMe().z - snapCar(tcar.i).z) < 1, 'the driver moves with the car');
+    const carBefore = snapCar(tcar.i);
+    await sleep(300);
+    max.send({ t: 'state', x: carBefore.x + 80, y: 0.35, z: carBefore.z, yaw: 0, pitch: 0, cy: 0 }); await sleep(200);
+    const jump = Math.hypot(snapCar(tcar.i).x - carBefore.x, snapCar(tcar.i).z - carBefore.z);
+    ok(jump < 10.5, `a car can't be teleported either (moved ${jump.toFixed(1)} m of 80)`);
+    max.send({ t: 'car' });
+    const out = await max.waitFor((m) => m.t === 'seat' && m.car === null, 2000, 'got out');
+    const parked = snapCar(tcar.i);
+    ok(out && Math.hypot(out.x - parked.x, out.z - parked.z) > 1.5 && !mw.boxes.some((b) => Math.abs(out.x - b.x) < b.w / 2 && Math.abs(out.z - b.z) < b.d / 2),
+      'getting out puts you beside the car, not inside a wall');
   }
-  await sleep(150);
-  const driven = Math.hypot(snapCar(tcar.i).x - carStart.x, snapCar(tcar.i).z - carStart.z);
-  ok(driven > 9, `driving is much faster than running (${driven.toFixed(1)} m in 0.7 s)`);
-  ok(Math.hypot(maxMe().x - snapCar(tcar.i).x, maxMe().z - snapCar(tcar.i).z) < 1, 'the driver moves with the car');
-  const carBefore = snapCar(tcar.i);
-  await sleep(300);
-  max.send({ t: 'state', x: carBefore.x + 80, y: 0.35, z: carBefore.z, yaw: 0, pitch: 0, cy: 0 }); await sleep(200);
-  const jump = Math.hypot(snapCar(tcar.i).x - carBefore.x, snapCar(tcar.i).z - carBefore.z);
-  ok(jump < 10.5, `a car can't be teleported either (moved ${jump.toFixed(1)} m of 80)`);
-  max.send({ t: 'car' });
-  const out = await max.waitFor((m) => m.t === 'seat' && m.car === null, 2000, 'got out');
-  const parked = snapCar(tcar.i);
-  ok(out && Math.hypot(out.x - parked.x, out.z - parked.z) > 1.5 && !mw.boxes.some((b) => Math.abs(out.x - b.x) < b.w / 2 && Math.abs(out.z - b.z) < b.d / 2),
-    'getting out puts you beside the car, not inside a wall');
 
   // --- throwables: pick up a grenade, drop it at your own feet ---
   const nade = await fetchLoot(['frag']);
@@ -592,6 +596,64 @@ async function main() {
   const burnt = await max.waitFor((m) => m.t === 'hurt' && m.by === 'Max', 1000, 'blast hurts');
   ok(!!burnt, `standing on your own grenade hurts (${burnt?.dmg} damage after armor)`);
   max.close(); nia.close(); sp.kill();
+
+  // --- squads: a third server, battle royale in duos (slow zone; each player spawns with a grenade for the knock-down checks) ---
+  const sq = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: '3125', SPAWN_PROTECT_MS: '0', TIME_UNIT_MS: '600000', START_THROWS: '1' }, stdio: 'ignore' });
+  for (let i = 0; i < 40; i++) { try { await new Promise((res, rej) => http.get('http://localhost:3125/', res).on('error', rej)); break; } catch { await sleep(150); } }
+  const sam = new Client('Sam', { t: 'create' }, 3125);
+  await sam.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Sam)');
+  sam.send({ t: 'settings', mode: 'br', squad: 2, sqBots: 2, maxPlayers: 4 });
+  await sam.waitFor((m) => m.t === 'lobby' && m.settings.squad === 2, 2000, 'duos set');
+  const tia = new Client('Tia', { t: 'join', room: sam.lobby.code }, 3125);
+  const uma = new Client('Uma', { t: 'join', room: sam.lobby.code }, 3125);
+  await tia.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Tia)');
+  await uma.waitFor((m) => m.t === 'lobby', 3000, 'lobby(Uma)');
+  sam.send({ t: 'squad', squad: 0 }); await sleep(100);
+  tia.send({ t: 'squad', squad: 0 }); await sleep(100);
+  uma.send({ t: 'squad', squad: 0 }); await sleep(250);
+  const picks = sam.lobby.players;
+  ok(picks.find((p) => p.n === 'Sam').squad === 0 && picks.find((p) => p.n === 'Tia').squad === 0 && picks.find((p) => p.n === 'Uma').squad === null,
+    'friends pick the same squad; a full squad refuses a third');
+  uma.close(); await sleep(200);
+  sam.send({ t: 'start' });
+  const samW = await sam.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Sam)');
+  const tiaW = await tia.waitFor((m) => m.t === 'welcome', 3000, 'welcome(Tia)');
+  ok(samW && tiaW && samW.squad === 0 && tiaW.squad === 0 && samW.team === null, 'Sam and Tia start in squad 1 (and no red/blue team)');
+  const samS0 = await sam.waitFor((m) => m.t === 'snap', 2000, 'snap(Sam)');
+  const samMe0 = samS0.ps.find((p) => p.i === samW.id), tiaMe0 = samS0.ps.find((p) => p.i === tiaW.id), sqBots = samS0.ps.filter((p) => p.b);
+  ok(Math.hypot(samMe0.x - tiaMe0.x, samMe0.z - tiaMe0.z) < 8 && sqBots.length === 2 && sqBots.every((b) => b.sq === 1), `squads land together (${Math.hypot(samMe0.x - tiaMe0.x, samMe0.z - tiaMe0.z).toFixed(1)} m apart); the bots make up squad 2`);
+
+  // knock-down: Sam drops his grenade at his feet; with Tia still up he goes down instead of dying
+  const samMe = () => sam.lastSnap.ps.find((p) => p.i === samW.id);
+  const sm = samMe();
+  sam.send({ t: 'state', x: sm.x, y: 0, z: sm.z, yaw: sm.w, pitch: -1.5 }); await sleep(80);
+  sam.send({ t: 'throw', k: 'frag', dir: [0, -1, 0] });
+  const knocked = await tia.waitFor((m) => m.t === 'knocked' && m.victim === samW.id, 4500, 'Sam knocked');
+  await sleep(150);
+  ok(knocked && samMe().dn === 1 && samMe().a === 1 && !sam.events.some((m) => m.t === 'killed' && m.victim === samW.id), 'a squad player is knocked down, not killed, while a squadmate is up');
+  ok(!tia.events.some((m) => m.t === 'hurt'), 'the grenade did not hurt his squadmate (friendly fire off)');
+  const shotsBefore = tia.events.filter((m) => m.t === 'shot').length;
+  sam.send({ t: 'state', x: samMe().x, y: 0, z: samMe().z, yaw: 0, pitch: 0 }); await sleep(60);
+  sam.send({ t: 'shoot', dir: [0, 0, -1] }); await sleep(250);
+  ok(tia.events.filter((m) => m.t === 'shot').length === shotsBefore, 'the downed can\u2019t shoot');
+  const bleed0 = samMe().hp; await sleep(1200);
+  ok(samMe().hp < bleed0, `the downed bleed out (${bleed0} → ${samMe().hp})`);
+  // Tia walks over and holds F
+  const tiaMe = () => tia.lastSnap.ps.find((p) => p.i === tiaW.id);
+  await walkTo(tia, tiaMe, samMe().x, samMe().z, 1.5, 8000);
+  tia.send({ t: 'revive', id: samW.id });
+  const revived = await sam.waitFor((m) => m.t === 'revived' && m.id === samW.id, 7000, 'Sam revived');
+  await sleep(150);
+  ok(revived && !samMe().dn && samMe().hp === 30, `a squadmate holding F for 5 s gets you up with 30 HP (by ${revived?.by})`);
+  // Tia goes down too (her own grenade); then Sam leaves: nobody is standing, so Tia is out
+  const tm = tiaMe();
+  tia.send({ t: 'state', x: tm.x, y: 0, z: tm.z, yaw: tm.w, pitch: -1.5 }); await sleep(80);
+  tia.send({ t: 'throw', k: 'frag', dir: [0, -1, 0] });
+  await tia.waitFor((m) => m.t === 'knocked' && m.victim === tiaW.id, 4500, 'Tia knocked');
+  sam.close();
+  const wiped = await tia.waitFor((m) => m.t === 'killed' && m.victim === tiaW.id, 2000, 'Tia out with her squad');
+  ok(!!wiped, 'with nobody left standing in the squad, the downed are out');
+  tia.close(); sq.kill();
 
   // --- battle royale (server side): own map, zone in snapshots, last one standing ---
   const ray = new Client('Ray');

@@ -72,6 +72,10 @@ else opens the host's invite link, so all players always run the same version. T
 | `1` `2` / wheel | Switch between your two guns |
 | `R` | Reload (uses spare ammo) |
 | `Tab` (hold) | Scoreboard |
+| `Tab` (battle royale) | Bag: loot in reach, attachments, heal items |
+| `F` (battle royale) | Pick up · get in/out of a car · hold next to a downed squadmate to revive |
+| `H` | Use the best heal item |
+| `G` / `T` | Throw a grenade / smoke |
 | `Enter` | Chat |
 | | All keys can be changed in **Settings → Controls** |
 | `Esc` | Pause menu: resume, invite friends, exit |
@@ -132,7 +136,7 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (83 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (92 checks).
 
 ## Credits
 
