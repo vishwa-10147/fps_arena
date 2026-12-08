@@ -18,6 +18,7 @@ Then open the printed URL:
 
 - **You:** http://localhost:3000
 - **Friends on your Wi-Fi/LAN:** the `Network:` URL shown at startup (e.g. `http://192.168.50.171:3000`)
+  - Your PC on two networks (say cable and Wi-Fi)? The room's invite box has a picker: choose the network your friends are on before copying the link. Wi-Fi is picked first.
   - If they can't connect, allow Node.js through the Windows Defender firewall prompt (or add an inbound rule for TCP port 3000).
 
 ## Settings
@@ -71,6 +72,10 @@ else opens the host's invite link, so all players always run the same version. T
 | `1` `2` / wheel | Switch between your two guns |
 | `R` | Reload (uses spare ammo) |
 | `Tab` (hold) | Scoreboard |
+| `Tab` (battle royale) | Bag: loot in reach, attachments, heal items |
+| `F` (battle royale) | Pick up · get in/out of a car · hold next to a downed squadmate to revive |
+| `H` | Use the best heal item |
+| `G` / `T` | Throw a grenade / smoke |
 | `Enter` | Chat |
 | | All keys can be changed in **Settings → Controls** |
 | `Esc` | Pause menu: resume, invite friends, exit |
@@ -131,7 +136,7 @@ npm test
 ```
 
 Boots its own server on port 3123 and verifies the HTTP layer, joining, bot spawning,
-movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (79 checks).
+movement validation, hitscan kills, kill feed, score, respawns, rooms, lobby, chat, ready-up, teams, match end, room list, private rooms, max players, map vote, start money, friendly fire, respawn time and time limit (92 checks).
 
 ## Credits
 

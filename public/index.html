@@ -55,10 +55,12 @@
 
   <div id="banner"></div>
   <div id="matchTimer" class="hidden"></div>
+  <div id="squadHud" class="hidden"></div>
   <div id="brBar" class="hidden"><span id="brAlive"></span><span id="brZone"></span><span id="brMeds"></span></div>
   <div id="pickupTip" class="hidden"></div>
   <div id="zoneWarn" class="hidden">OUTSIDE THE ZONE — get inside the blue wall</div>
   <canvas id="minimap" class="hidden" width="180" height="180" aria-label="Minimap"></canvas>
+  <div id="downTag" class="hidden">YOU'RE DOWN — crawl to cover. A squadmate can hold F next to you to revive you.</div>
   <div id="protectTag">SPAWN PROTECTION — ends when you shoot</div>
   <div id="chat">
     <div id="chatLog" class="chatLog"></div>
@@ -97,11 +99,13 @@
     <h2>ROOM <span id="roomCode"></span></h2>
     <button class="menuBtn inviteCopy">&#128279; Copy invite link</button>
     <div class="inviteText dim"></div>
+    <select class="inviteNet hidden" aria-label="Which of your networks to invite friends on"></select>
     <div class="lobbyCols">
       <div>
         <h3>PLAYERS</h3>
         <ul id="lobbyPlayers"></ul>
         <button id="sideBtn" class="menuBtn">&#8644; Switch team</button>
+        <div id="squadPick" class="hidden"></div>
       </div>
       <div id="lobbySettings">
         <h3>MATCH <span id="hostNote" class="dim"></span></h3>
@@ -113,7 +117,8 @@
         <label>Time limit <select id="setTime"></select></label>
         <label>Start money <select id="setMoney"></select></label>
         <label>Respawn time <select id="setRespawn"></select></label>
-        <label class="chk">Friendly fire (team mode) <input type="checkbox" id="setFF"></label>
+        <label>Squads <select id="setSquad"><option value="1">Solo</option><option value="2">Duos (2)</option><option value="4">Squads (4)</option></select></label>
+        <label class="chk">Friendly fire (teams and squads) <input type="checkbox" id="setFF"></label>
         <label class="chk">Private (hidden from room list) <input type="checkbox" id="setPrivate"></label>
         <label class="chk">Players vote for the map <input type="checkbox" id="setVote"></label>
         <label class="chk">Respawns until the 4th zone shrink <input type="checkbox" id="setBrRespawn"></label>
@@ -167,6 +172,7 @@
     <button id="resumeBtn" class="menuBtn primary">&#9654; Resume</button>
     <button class="menuBtn inviteCopy">&#128279; Invite friends (copy link)</button>
     <div class="inviteText dim"></div>
+    <select class="inviteNet hidden" aria-label="Which of your networks to invite friends on"></select>
     <button class="menuBtn settingsBtn">&#9881; Settings</button>
     <button id="exitBtn" class="menuBtn danger">&#10006; Exit to main menu</button>
   </div>

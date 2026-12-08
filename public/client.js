@@ -19,7 +19,7 @@ const SETTINGS_KEY = 'arenaFpsSettings';
 const DEFAULT_BINDS = {
   forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD', jump: 'Space', sprint: 'ShiftLeft',
   crouch: 'KeyC', prone: 'KeyZ', leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', slot1: 'Digit1', slot2: 'Digit2',
-  buy: 'KeyB', scores: 'Tab', chat: 'Enter', mute: 'KeyM', interact: 'KeyF', heal: 'KeyH',
+  buy: 'KeyB', scores: 'Tab', chat: 'Enter', mute: 'KeyM', interact: 'KeyF', heal: 'KeyH', frag: 'KeyG', smoke: 'KeyT',
 };
 const DEFAULTS = {
   sens: 1, adsSens: 1, scopeSens: 1, invertY: false, crouchToggle: true, aimToggle: false,
@@ -332,6 +332,111 @@ function clearWorld() {
   colliders = [];
 }
 
+/* ---------------------------------------------- houses and trees (looks only) */
+// Collision stays the server's boxes; this only dresses them up. Each part is one merged mesh or one
+// instanced mesh, so the whole map stays a handful of draw calls (fine on laptops).
+const HOUSE_WALLS = [0xd9cbb0, 0xb9c4c9, 0xc98f6b, 0xa9b89a, 0xe0d6c8];
+const HOUSE_ROOFS = [0x8a3b2e, 0x4a4f57, 0x6d4c3d, 0x7a5a2f];
+const tint = (geo, hex) => { // paint every vertex one colour (for merged meshes with vertexColors)
+  const c = new THREE.Color(hex), n = geo.attributes.position.count, a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { a[i * 3] = c.r; a[i * 3 + 1] = c.g; a[i * 3 + 2] = c.b; }
+  geo.setAttribute('color', new THREE.BufferAttribute(a, 3));
+  return geo;
+};
+// which wall belongs to which house (walls inside a roof's footprint), and that house's index
+function houseWalls(roofs) {
+  const of = new Map();
+  roofs.forEach((r, i) => {
+    for (const b of boxes) if (b.k === 'wall' && Math.abs(b.x - r.x) <= r.w / 2 + 0.01 && Math.abs(b.z - r.z) <= r.d / 2 + 0.01) of.set(b, i);
+  });
+  return of;
+}
+function drawHouses(roofs, wallsOf) {
+  const roofGeos = [], trim = [], glass = [];
+  roofs.forEach((r, i) => {
+    // sloped (gable) roof: a triangle pushed along the long side; the end triangles are wall-coloured
+    const along = r.w >= r.d, L = (along ? r.w : r.d) + 0.8, S = (along ? r.d : r.w) + 0.8, rise = Math.min(2.4, S * 0.3);
+    const shape = new THREE.Shape([new THREE.Vector2(-S / 2, 0), new THREE.Vector2(S / 2, 0), new THREE.Vector2(0, rise)]);
+    let g = new THREE.ExtrudeGeometry(shape, { depth: L, bevelEnabled: false }).translate(0, 0, -L / 2);
+    if (along) g.rotateY(Math.PI / 2);
+    g.translate(r.x, r.h, r.z);
+    g = g.index ? g.toNonIndexed() : g;
+    const col = new Float32Array(g.attributes.position.count * 3), roofC = new THREE.Color(HOUSE_ROOFS[i % HOUSE_ROOFS.length]), wallC = new THREE.Color(HOUSE_WALLS[i % HOUSE_WALLS.length]);
+    for (const grp of g.groups) for (let v = grp.start; v < grp.start + grp.count; v++) (grp.materialIndex === 0 ? wallC : roofC).toArray(col, v * 3);
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.clearGroups();
+    roofGeos.push(g);
+    // a chimney on one slope
+    const cx = along ? r.w * 0.25 : S * 0.18, cz = along ? S * 0.18 : r.d * 0.25;
+    roofGeos.push(tint(new THREE.BoxGeometry(0.6, 1.8, 0.6).translate(r.x + cx, r.h + rise * 0.5 + 0.5, r.z + cz).toNonIndexed(), 0x6e5a4e));
+  });
+  // windows on the house walls, and a lintel over each doorway (two wall pieces in line with a gap)
+  const walls = [...wallsOf.keys()];
+  for (const b of walls) {
+    const alongX = b.w > b.d, len = alongX ? b.w : b.d, t = alongX ? b.d : b.w;
+    const n = len < 2.4 ? 0 : Math.max(1, Math.floor(len / 3.4));
+    for (let k = 0; k < n; k++) {
+      const off = -len / 2 + len * (k + 0.5) / n, x = b.x + (alongX ? off : 0), z = b.z + (alongX ? 0 : off);
+      trim.push(new THREE.BoxGeometry(alongX ? 1.3 : t + 0.06, 1.1, alongX ? t + 0.06 : 1.3).translate(x, 1.75, z));
+      glass.push(new THREE.BoxGeometry(alongX ? 1.05 : t + 0.1, 0.85, alongX ? t + 0.1 : 1.05).translate(x, 1.75, z));
+    }
+  }
+  for (const a of walls) for (const b of walls) {
+    if (a === b || wallsOf.get(a) !== wallsOf.get(b)) continue;
+    const ax = a.w > a.d;
+    if (ax !== (b.w > b.d)) continue;
+    const [pa, pb, qa, qb] = ax ? [a.x, b.x, a.z, b.z] : [a.z, b.z, a.x, b.x];
+    if (Math.abs(qa - qb) > 0.01 || pa >= pb) continue; // same line, a before b
+    const gapFrom = pa + (ax ? a.w : a.d) / 2, gapTo = pb - (ax ? b.w : b.d) / 2, gap = gapTo - gapFrom;
+    if (gap < 2 || gap > 4) continue;
+    const mid = (gapFrom + gapTo) / 2, t = ax ? a.d : a.w, top = a.h;
+    trim.push(new THREE.BoxGeometry(ax ? gap : t + 0.04, top - 2.7, ax ? t + 0.04 : gap).translate(ax ? mid : qa, (top + 2.7) / 2, ax ? qa : mid));
+  }
+  const add = (geos, mat, shadow) => {
+    if (!geos.length) return;
+    const m = new THREE.Mesh(mergeGeometries(geos), mat);
+    geos.forEach((g) => g.dispose());
+    m.castShadow = shadow; m.receiveShadow = true;
+    world.add(m);
+  };
+  add(roofGeos, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }), true);
+  add(trim, new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.7 }), false);
+  add(glass, new THREE.MeshStandardMaterial({ color: 0x2b3a4a, roughness: 0.25, metalness: 0.3 }), false);
+}
+// trees: a round trunk, then either a pine (three stacked cones) or a leafy tree (three blobs).
+// Leaves start above head height so they never hide anyone. Kind and size come from the position, so everyone sees the same.
+function drawTrees(trees) {
+  const hash = (b) => Math.abs(Math.sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453) % 1;
+  const pines = trees.filter((b) => hash(b) < 0.5), leafy = trees.filter((b) => hash(b) >= 0.5);
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), s = new THREE.Vector3(), c = new THREE.Color();
+  const inst = (geo, mat, count, fill) => {
+    if (!count) return null;
+    const im = new THREE.InstancedMesh(geo, mat, count);
+    let i = 0;
+    fill((x, y, z, sc, hex, jitter) => {
+      q.setFromAxisAngle(v.set(0, 1, 0), (x * 7 + z * 3) % 6.28);
+      im.setMatrixAt(i, m4.compose(v.set(x, y, z), q, s.set(sc, sc, sc)));
+      im.setColorAt(i, c.set(hex).offsetHSL(0, 0, jitter));
+      i++;
+    });
+    im.castShadow = true; im.receiveShadow = true;
+    world.add(im);
+    return im;
+  };
+  const trunk = inst(new THREE.CylinderGeometry(0.22, 0.34, 1, 7).translate(0, 0.5, 0), new THREE.MeshStandardMaterial({ roughness: 0.95 }), trees.length,
+    (put) => trees.forEach((b) => { put(b.x, 0, b.z, 1, 0x6b4a2e, (hash(b) - 0.5) * 0.08); }));
+  if (trunk) { // trunks are as tall as the server's (7 m): stretch only in y
+    trees.forEach((b, i) => { trunk.getMatrixAt(i, m4); m4.decompose(v, q, s); trunk.setMatrixAt(i, m4.compose(v, q, s.set(1, b.h, 1))); });
+    colliders.push(trunk); // tracers stop on trunks
+  }
+  inst(new THREE.ConeGeometry(1, 1.6, 8), new THREE.MeshStandardMaterial({ roughness: 0.9 }), pines.length * 3,
+    (put) => pines.forEach((b) => { const k = 0.85 + hash(b) * 0.4, g = (hash(b) - 0.5) * 0.1;
+      put(b.x, 3.6 * k, b.z, 2.5 * k, 0x2f5a2e, g); put(b.x, 5.0 * k, b.z, 2.0 * k, 0x356534, g); put(b.x, 6.3 * k, b.z, 1.4 * k, 0x3b6e39, g); }));
+  inst(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshStandardMaterial({ roughness: 0.9, flatShading: true }), leafy.length * 3,
+    (put) => leafy.forEach((b) => { const k = 0.85 + hash(b) * 0.35, g = (hash(b) - 0.5) * 0.12;
+      put(b.x, 5.2 * k, b.z, 2.2 * k, 0x4f8a3a, g); put(b.x + 0.9 * k, 6.2 * k, b.z + 0.4 * k, 1.6 * k, 0x5a9842, g); put(b.x - 0.8 * k, 6.0 * k, b.z - 0.6 * k, 1.5 * k, 0x4a8236, g); }));
+}
+
 function buildWorld(cfg) {
   clearWorld();
   boxes = cfg.boxes;
@@ -376,14 +481,16 @@ function buildWorld(cfg) {
 
   // obstacles: one merged mesh per colour, so a big map is a handful of draw calls instead of hundreds
   const byColor = new Map();
+  const roofs = cfg.roofs || [], wallsOf = houseWalls(roofs);
   for (const b of boxes) {
-    const isCrate = b.c === CRATE_COLOR;
+    if (b.k === 'tree') continue; // drawn as round trunks with the trees below
+    const isCrate = b.c === CRATE_COLOR, colour = wallsOf.has(b) ? HOUSE_WALLS[wallsOf.get(b) % HOUSE_WALLS.length] : b.c;
     const geo = new THREE.BoxGeometry(b.w, b.h, b.d);
     // crates show one full crate face per side; everything else tiles concrete by world size
     if (!isCrate) worldUV(geo, b.w, b.h, b.d, 3);
     geo.translate(b.x, b.h / 2, b.z);
-    if (!byColor.has(b.c)) byColor.set(b.c, []);
-    byColor.get(b.c).push(geo);
+    if (!byColor.has(colour)) byColor.set(colour, []);
+    byColor.get(colour).push(geo);
   }
   for (const [c, geos] of byColor) {
     const mat = c === CRATE_COLOR
@@ -396,22 +503,10 @@ function buildWorld(cfg) {
     world.add(m); colliders.push(m);
   }
 
-  // decoration (not solid, so not in colliders): tree tops above head height, house roofs
+  // decoration: sloped roofs, windows, door lintels, trees
   const trees = boxes.filter((b) => b.k === 'tree');
-  if (trees.length) {
-    const leaves = new THREE.InstancedMesh(new THREE.ConeGeometry(2.4, 5.5, 7), new THREE.MeshStandardMaterial({ color: 0x3f6b35, roughness: 0.9 }), trees.length);
-    const mtx = new THREE.Matrix4();
-    trees.forEach((b, i) => leaves.setMatrixAt(i, mtx.makeTranslation(b.x, b.h - 1.6, b.z)));
-    leaves.castShadow = true;
-    world.add(leaves);
-  }
-  if (cfg.roofs && cfg.roofs.length) {
-    const geos = cfg.roofs.map((r) => new THREE.BoxGeometry(r.w + 0.4, 0.3, r.d + 0.4).translate(r.x, r.h + 0.15, r.z));
-    const roof = new THREE.Mesh(mergeGeometries(geos), new THREE.MeshStandardMaterial({ color: 0x6d4c3d, roughness: 0.85 }));
-    geos.forEach((g) => g.dispose());
-    roof.castShadow = roof.receiveShadow = true;
-    world.add(roof);
-  }
+  if (trees.length) drawTrees(trees);
+  if (roofs.length) drawHouses(roofs, wallsOf);
   isBrMap = !!cfg.br;
   if (isBrMap) drawMinimapBase();
   rebuildRayTargets();
@@ -551,7 +646,8 @@ function createRemote(s) {
     body.material.visible = false; head.material.visible = false; helmet.visible = false;
   }
 
-  const tag = nameSprite(s.n, col);
+  const tag = nameSprite(s.n, mySquad !== null && s.sq === mySquad && s.i !== myId ? 0x5be37a : col);
+  if (mySquad !== null && s.sq === mySquad) { tag.material.depthTest = false; tag.renderOrder = 5; } // squadmates' names show through walls
   tag.position.y = 2.25;
   group.add(tag);
 
@@ -600,17 +696,19 @@ function remoteMuzzle(r, yawv) {
 
 function onSnapshot(msg) {
   if (msg.cars) syncCars(msg);
+  if (msg.ps && msg.t === 'snap') syncNades(msg.nades);
   const seen = new Set();
   for (const s of msg.ps) {
     seen.add(s.i);
     let r = players.get(s.i);
     if (!r) { r = createRemote(s); players.set(s.i, r); }
-    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm; r.car = s.v || null; r.seat = s.st;
+    r.name = s.n; r.kills = s.k; r.deaths = s.d; r.hp = s.hp; r.bot = !!s.b; r.team = s.tm; r.sq = s.sq ?? null; r.car = s.v || null; r.seat = s.st; r.downed = !!s.dn; r.rv = s.rv;
     if (r.isMe) ui.hud.classList.toggle('protected', !!s.sp);
     else if (r.prot !== !!s.sp) { r.prot = !!s.sp; setProtectedLook(r, r.prot); }
     if (r.isMe) {
       // the server is the source of truth for our hp (damage + regen)
       if (alive && s.a && s.hp !== hp) { hp = s.hp; updateHealthUI(); }
+      if (alive && !!s.dn !== downed) setDowned(!!s.dn);
       continue;
     }
     setRemoteLook(r, s.s || 'stand', s.g || 'pistol');
@@ -918,12 +1016,15 @@ window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') toggleBag(false);
       if (act === 'heal' && !e.repeat) heal();
     } else if (alive && !e.repeat) {
+      if (downed) return void (keys[e.code] = true); // down: crawl only
       if (act === 'interact') {
-        if (myCar) send({ t: 'car' }); // get out
+        if (nearMate) { reviving = nearMate.id; send({ t: 'revive', id: nearMate.id }); } // hold to revive
+        else if (myCar) send({ t: 'car' }); // get out
         else if (nearCar) send({ t: 'car', id: nearCar.id });
         else if (nearLoot) send({ t: 'pickup', id: nearLoot.id });
       }
       if (act === 'heal') heal();
+      if (act === 'frag' || act === 'smoke') throwIt(act);
       if (act === 'reload') startReload();
       if (act === 'slot1') switchSlot(0);
       if (act === 'slot2') switchSlot(1);
@@ -945,6 +1046,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   const act = actionOf(e.code);
   if (act === 'scores') { scoreboardOpen = false; syncScoreboard(); }
+  if (act === 'interact' && reviving) { reviving = null; send({ t: 'revive' }); } // let go: the revive stops
   if (act === 'crouch' && !S.crouchToggle && playing && stance === 'crouch') setStance('stand'); // hold-to-crouch
   keys[e.code] = false;
 });
@@ -967,7 +1069,7 @@ window.addEventListener('contextmenu', (e) => { if (playing) e.preventDefault();
 window.addEventListener('mousedown', (e) => {
   if (!playing || !alive || menuOpen() || isPaused() || chatOpen) return;
   if (!locked) { lockPointer(); if (!noLock) return; }
-  if (myCar && mySeat === 0) return; // hands on the wheel
+  if ((myCar && mySeat === 0) || downed) return; // hands on the wheel / down: can't shoot
   if (e.button === 2) { aiming = S.aimToggle ? !aiming : true; return; }
   if (e.button !== 0) return;
   firing = true;
@@ -1030,7 +1132,7 @@ function applyInv(m) {
     banner('AMMO REFILLED', 900);
   }
   if (m.ammo) { ammoBySlot = [...m.ammo]; reserveBySlot = [...m.reserve]; } // the server's count is the one that counts
-  if (m.att) { att = m.att; bag = m.bag; heals = m.heals; boost = m.boost; boostAt = performance.now(); helm = m.helm || 0; }
+  if (m.att) { att = m.att; bag = m.bag; heals = m.heals; throws = m.throws || {}; boost = m.boost; boostAt = performance.now(); helm = m.helm || 0; }
   const changedGun = m.slots[m.cur] !== slots[cur] || m.cur !== cur;
   slots = m.slots; cur = m.cur; money = m.money;
   if (m.armor !== undefined) { armor = m.armor; helmet = m.helmet; updateHealthUI(); }
@@ -1093,6 +1195,7 @@ $('buyList').addEventListener('click', (e) => {
 $('buyClose').addEventListener('click', () => toggleBuy(false));
 
 function setStance(st) {
+  if (downed && st !== 'prone') return; // down: only a crawl
   stance = st;
   if (st !== 'stand') sprinting = false;
   if (st === 'prone') lean = 0;
@@ -1223,7 +1326,8 @@ function updateWeaponUI() {
   $('money').textContent = '$' + money;
   $('slots').innerHTML = slots.map((w, i) =>
     `<div class="slot ${i === cur ? 'on' : ''} ${w ? '' : 'empty'}"><b>${i + 1}</b> ${w ? WEAPONS[w].name : 'empty'}${Object.keys(att[i]).length ? ' <i>+' + Object.keys(att[i]).length + '</i>' : ''}</div>`).join('');
-  if (matchMode === 'br') $('brMeds').textContent = Object.keys(HEALS).map((k) => HEALS[k].icon + ' ' + (heals[k] || 0)).join('  ') + ' · ' + keyName(S.binds.heal);
+  if (matchMode === 'br') $('brMeds').textContent = Object.keys(HEALS).map((k) => HEALS[k].icon + ' ' + (heals[k] || 0)).join('  ') + ' · ' + keyName(S.binds.heal) +
+    Object.keys(THROWS).map((k) => '   ' + THROWS[k].icon + ' ' + (throws[k] || 0) + ' · ' + keyName(S.binds[k])).join('');
 }
 // red arc around the crosshair pointing toward whoever hit you
 let hurtDirTimer = null;
@@ -1335,7 +1439,7 @@ function onMessage(m) {
   switch (m.t) {
     case 'welcome': {
       myId = m.id;
-      roomCode = m.code; matchMode = m.mode; showInvite();
+      roomCode = m.code; matchMode = m.mode; mySquad = m.squad ?? null; showInvite();
       matchEndsAt = m.timeLeft ? performance.now() + m.timeLeft : 0;
       $('matchTimer').classList.toggle('hidden', !matchEndsAt);
       ui.lobby.classList.add('hidden');
@@ -1345,6 +1449,7 @@ function onMessage(m) {
       resetLoot(m.loot);
       if (m.car) CARCFG = m.car;
       resetCars(m.cars);
+      THROWS = m.throws || {}; throws = {}; resetThrows(m.smokes);
       buildWorld(m);
       const me = m.players.find((p) => p.i === myId);
       if (me) { px = me.x; py = me.y; pz = me.z; yaw = me.w; pitch = me.h; }
@@ -1365,7 +1470,7 @@ function onMessage(m) {
       audio();
       killsToWin = m.ktw;
       const side = m.team === 0 ? ' · you are RED' : m.team === 1 ? ' · you are BLUE' : '';
-      if (m.br) banner(m.spectate ? 'BATTLE ROYALE IN PROGRESS — YOU JOIN NEXT ROUND' : 'BATTLE ROYALE — STAY INSIDE THE BLUE ZONE', 4200);
+      if (m.br) banner(m.spectate ? 'BATTLE ROYALE IN PROGRESS — YOU JOIN NEXT ROUND' : (mySquad !== null ? 'SQUAD ' + (mySquad + 1) + ' — STICK TOGETHER, ' : 'BATTLE ROYALE — ') + 'STAY INSIDE THE BLUE ZONE', 4200);
       else banner(m.mapName.toUpperCase() + (m.mode === 'tdm' ? ' — TEAM DEATHMATCH' : ' — FREE-FOR-ALL') + side + ' · first to ' + m.ktw + ' · B to buy', 3200);
       if (m.spectate) showOut('Match in progress', 'You join the next round. Watching from above.');
       break;
@@ -1373,6 +1478,17 @@ function onMessage(m) {
     case 'inv': if (WEAPONS.pistol) applyInv(m); break; // the join-time copy can arrive before welcome; welcome is followed by another
     case 'buyfail': banner(m.why.toUpperCase(), 1200); break;
     case 'seat': onSeat(m); break;
+    case 'boom': onBoom(m); break;
+    case 'knocked': {
+      const name = m.victim === myId ? 'You' : (players.get(m.victim)?.name || '?');
+      killfeedAdd(m.killer, name, m.head, m.killer === (players.get(myId)?.name || ''), m.victim === myId, 'knocked');
+      if (m.victim === myId) sfxHurt();
+      break;
+    }
+    case 'revived':
+      if (m.id === myId) banner('REVIVED BY ' + m.by.toUpperCase(), 1500);
+      else if (reviving === m.id) { reviving = null; banner('REVIVED ' + (players.get(m.id)?.name || '').toUpperCase(), 1500); }
+      break;
     case 'lootAdd': m.items.forEach(addLootItem); lootAt = 0; break;
     case 'lootDel': removeLootItem(m.id); lootAt = 0; break;
     case 'full':
@@ -1411,7 +1527,8 @@ function onMessage(m) {
       break;
     }
     case 'hitc': showHitmarker(m.part); break;
-    case 'placed': showOut('You placed #' + m.place + ' of ' + m.of, 'Watching from above until the round ends.'); break;
+    case 'placed': if (m.squadUp) showOut('You are out', 'Your squad is still fighting. Watching from above.');
+      else showOut((mySquad !== null ? 'Your squad placed #' : 'You placed #') + m.place + ' of ' + m.of, 'Watching from above until the round ends.'); break;
     case 'banner': banner(m.text, 3800); sfxBlip(660, 0.15, 0.3, 'sine'); break;
     case 'ammo': // the server rejected a shot: take its count (it's the one that counts)
       if (m.slot === cur && !reloading) { ammoBySlot[cur] = m.mag; reserveBySlot[cur] = m.reserve; updateWeaponUI(); }
@@ -1502,7 +1619,7 @@ function updateSelf(dt, nowT) {
   // sprint: Shift while moving forward and standing, not aiming/reloading
   const sliding = nowT < slideUntil;
   sprinting = !sliding && held('sprint') && f > 0 && stance === 'stand' && !aiming && onGround && !reloading;
-  const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1);
+  const speed = MOVE_SPEED * STANCE_SPEED[stance] * (sprinting ? SPRINT : 1) * (aiming ? 0.7 : 1) * (downed ? 0.65 : 1);
 
   // smooth acceleration toward the wished velocity (less control in the air; almost none mid-slide)
   const k = Math.min(1, dt * (sliding ? 1.2 : onGround ? ACCEL_GROUND : ACCEL_AIR));
@@ -1638,6 +1755,7 @@ function frame() {
   if (playing && alive) updateSelf(dt, nowT);
   if (playing) {
     if (cars.size) updateCarMeshes(nowT);
+    if (nadeMeshes.size) updateNadeMeshes(dt);
     updateCamera(nowT, dt);
     updateRemotes(nowT);
     updateEffects(nowT);
@@ -1665,6 +1783,16 @@ function frame() {
 
 /* ----------------------------------------------------------- battle royale */
 let isBrMap = false, outOfMatch = false, zoneState = null, zoneAt = 0, brHudAt = 0;
+let mySquad = null; // battle royale duos/squads: my squad number, null when solo
+let downed = false, reviving = null, nearMate = null; // knocked down; whose revive I'm holding; a downed squadmate in reach
+const isMate = (r) => mySquad !== null && r.sq === mySquad && !r.isMe;
+function setDowned(on) {
+  downed = on;
+  $('downTag').classList.toggle('hidden', !on);
+  ui.hud.classList.toggle('downed', on);
+  if (on) { setStance('prone'); firing = false; aiming = false; reloading = false; ui.reloadTip.classList.remove('on'); toggleBag(false); banner('YOU ARE DOWN', 1500); }
+  else setStance('stand');
+}
 // the zone: a see-through blue wall where the safe circle ends, and a white ring where it's heading
 const zoneWall = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 96, 1, true),
   new THREE.MeshBasicMaterial({ color: 0x3f8cff, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }));
@@ -1683,6 +1811,7 @@ function updateZoneMesh() {
 function setBrHud(on) {
   for (const id of ['brBar', 'minimap']) $(id).classList.toggle('hidden', !on);
   $('moneyWrap').classList.toggle('hidden', on);
+  if (!on) $('squadHud').classList.add('hidden');
   if (!on) { $('zoneWarn').classList.add('hidden'); ui.hud.classList.remove('outside'); zoneWall.visible = zoneNext.visible = false; }
 }
 /* ------------------------------------------------------------ battle royale cars */
@@ -1816,6 +1945,95 @@ function updateChaseCam(dt) {
   camera.lookAt(px - bx * 4, 1.2, pz - bz * 4);
 }
 
+/* ------------------------------------------------------------- throwables */
+// G throws a grenade, T a smoke, a little above where you look. The server flies them; we draw what it sends.
+let THROWS = {}, throws = {};
+const nadeMeshes = new Map(); // id -> mesh, eased toward the latest snapshot position
+const throwGroup = new THREE.Group(); // grenades in flight and smoke clouds; cleared with the match
+scene.add(throwGroup);
+const NADE_GEO = new THREE.SphereGeometry(0.09, 8, 6);
+const NADE_MAT = { frag: new THREE.MeshLambertMaterial({ color: 0x3f5f2a }), smoke: new THREE.MeshLambertMaterial({ color: 0x9aa3ab }) };
+const smokeTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 4, 32, 32, 31);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.6, 'rgba(255,255,255,0.75)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+function resetThrows(smokes) {
+  throwGroup.clear(); nadeMeshes.clear();
+  for (const sm of smokes || []) if (sm.left > 0) smokeCloud(sm.x, 0.5, sm.z, sm.left, true);
+}
+function throwIt(k) {
+  if (!THROWS[k]) return;
+  if (!(throws[k] > 0)) return banner(k === 'frag' ? 'NO GRENADES' : 'NO SMOKES', 900);
+  if (myCar && mySeat === 0) return banner('CAN\'T THROW WHILE DRIVING', 900);
+  camera.getWorldDirection(_dir);
+  _dir.y += 0.18; _dir.normalize(); // a slight lob
+  send({ t: 'throw', k, dir: [_dir.x, _dir.y, _dir.z].map((v) => Math.round(v * 1000) / 1000) });
+  throws[k]--; updateWeaponUI(); // the server's inv confirms
+  sfxBlip(420, 0.06, 0.2, 'triangle');
+}
+function syncNades(list) {
+  const seen = new Set();
+  for (const n of list || []) {
+    seen.add(n.i);
+    let m = nadeMeshes.get(n.i);
+    if (!m) { m = new THREE.Mesh(NADE_GEO, NADE_MAT[n.k] || NADE_MAT.frag); m.position.set(n.x, n.y, n.z); throwGroup.add(m); nadeMeshes.set(n.i, m); }
+    m.userData.to = [n.x, n.y, n.z];
+  }
+  for (const [id, m] of nadeMeshes) if (!seen.has(id)) { throwGroup.remove(m); nadeMeshes.delete(id); }
+}
+function updateNadeMeshes(dt) {
+  const k = Math.min(1, dt * 15);
+  for (const m of nadeMeshes.values()) {
+    const [x, y, z] = m.userData.to;
+    m.position.x += (x - m.position.x) * k; m.position.y += (y - m.position.y) * k; m.position.z += (z - m.position.z) * k;
+    m.rotation.x += dt * 8;
+  }
+}
+function onBoom(m) {
+  const mesh = nadeMeshes.get(m.id);
+  if (mesh) { throwGroup.remove(mesh); nadeMeshes.delete(m.id); }
+  const d = Math.hypot(m.x - px, m.z - pz);
+  if (m.k === 'smoke') { smokeCloud(m.x, m.y, m.z, m.lasts); sfxBlip(260, 0.4, 0.15 * Math.max(0.15, 1 - d / 60), 'sine'); return; }
+  const pos = new THREE.Vector3(m.x, m.y + 0.3, m.z);
+  spawnSpark(pos, 0xffb040, 40, 9);
+  spawnSpark(pos, 0x6b6b6b, 24, 4);
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, depthWrite: false }));
+  ball.position.copy(pos);
+  scene.add(ball);
+  const born = performance.now();
+  effects.push({ update(t) {
+    const k = (t - born) / 320;
+    if (k >= 1) { scene.remove(ball); ball.geometry.dispose(); ball.material.dispose(); return false; }
+    ball.scale.setScalar(0.5 + k * 3.5); ball.material.opacity = 0.85 * (1 - k);
+    return true;
+  } });
+  const near = Math.max(0, 1 - d / 30);
+  shake = Math.min(0.9, shake + near * 0.8);
+  sfxShot(Math.max(0.12, near) * 1.4, 'sniper');
+}
+// a smoke cloud: soft grey puffs that swell, hang for `lasts` ms, then thin out
+function smokeCloud(x, y, z, lasts, instant = false) {
+  const puffs = [];
+  for (let i = 0; i < 16; i++) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, color: 0xc9cdd1, transparent: true, depthWrite: false, opacity: 0 }));
+    const a = Math.random() * Math.PI * 2, r = Math.random() * 3.2;
+    s.position.set(x + Math.cos(a) * r, Math.max(0.6, y) + Math.random() * 2.6, z + Math.sin(a) * r);
+    s.userData.size = 3.5 + Math.random() * 2.5;
+    throwGroup.add(s); puffs.push(s);
+  }
+  const born = performance.now() - (instant ? 1500 : 0), end = performance.now() + lasts;
+  effects.push({ update(t) {
+    if (!puffs[0].parent) return false; // cleared with the match
+    const grow = Math.min(1, (t - born) / 1500), fade = clamp((end - t) / 2000, 0, 1);
+    if (fade <= 0) { puffs.forEach((p) => { throwGroup.remove(p); p.material.dispose(); }); return false; }
+    for (const p of puffs) { p.scale.setScalar(p.userData.size * (0.3 + 0.7 * grow)); p.material.opacity = 0.92 * Math.min(grow * 2, 1) * fade; }
+    return true;
+  } });
+}
+
 /* ------------------------------------------------------ battle royale loot */
 // what's on the ground (the server's list): drawn as small coloured boxes, F picks up the nearest
 let PICKUP_RANGE = 2.6, BAG_SLOTS = 8, nearLoot = null, lootAt = 0, bagSig = '';
@@ -1826,9 +2044,9 @@ const LOOT_DRAW = 70; // further than this isn't drawn
 const LOOT_LOOK = (() => {
   const mat = (c) => new THREE.MeshLambertMaterial({ color: c, emissive: c, emissiveIntensity: 0.4 });
   const gun = new THREE.BoxGeometry(0.95, 0.16, 0.24), small = new THREE.BoxGeometry(0.34, 0.22, 0.34), box = new THREE.BoxGeometry(0.5, 0.3, 0.4);
-  return { gun: [gun, mat(0xe07b2a)], attach: [small, mat(0x4fd1c5)], medkit: [box, mat(0xf2f4f6)], drink: [small, mat(0x5fd35a)], pills: [small, mat(0xff8a8a)], ammo: [small, mat(0xd9b12f)], kevlar: [box, mat(0x3b74c9)], helmet: [small, mat(0x3b74c9)] };
+  return { gun: [gun, mat(0xe07b2a)], attach: [small, mat(0x4fd1c5)], medkit: [box, mat(0xf2f4f6)], drink: [small, mat(0x5fd35a)], pills: [small, mat(0xff8a8a)], frag: [small, mat(0x3f5f2a)], smoke: [small, mat(0x9aa3ab)], ammo: [small, mat(0xd9b12f)], kevlar: [box, mat(0x3b74c9)], helmet: [small, mat(0x3b74c9)] };
 })();
-const lootName = (k) => (WEAPONS[k] || ATTACH[k] || HEALS[k] || { ammo: { name: 'Ammo box' }, kevlar: { name: 'Vest (+100 armor)' }, helmet: { name: 'Helmet (+100 head armor)' } }[k] || { name: k }).name;
+const lootName = (k) => (WEAPONS[k] || ATTACH[k] || HEALS[k] || THROWS[k] || { ammo: { name: 'Ammo box' }, kevlar: { name: 'Vest (+100 armor)' }, helmet: { name: 'Helmet (+100 head armor)' } }[k] || { name: k }).name;
 function addLootItem(it) {
   const [g, m] = LOOT_LOOK[WEAPONS[it.k] ? 'gun' : ATTACH[it.k] ? 'attach' : it.k] || LOOT_LOOK.ammo;
   const mesh = new THREE.Mesh(g, m);
@@ -1855,9 +2073,16 @@ function updateLoot(nowT) {
     const d = Math.hypot(c.x - px, c.z - pz);
     if (d < CARCFG.enter + CARCFG.r - 0.5 && (!nearCar || d < Math.hypot(nearCar.x - px, nearCar.z - pz))) nearCar = c;
   }
+  nearMate = null;
+  if (alive && !downed && mySquad !== null) for (const r of players.values()) {
+    if (!isMate(r) || !r.alive || !r.downed) continue;
+    if (Math.hypot(r.mesh.position.x - px, r.mesh.position.z - pz) < 2.2) { nearMate = r; break; }
+  }
+  if (reviving && !nearMate) { reviving = null; send({ t: 'revive' }); } // walked off
   const tip = $('pickupTip'), F = '<b>' + keyName(S.binds.interact) + '</b> ';
-  tip.classList.toggle('hidden', !(nearLoot || nearCar || (myCar && alive)) || bagOpen);
-  if (myCar) tip.innerHTML = F + 'Get out' + (mySeat === 0 ? ' <span class="dim">· ' + Math.round(Math.abs(carSpeed) * 3.6) + ' km/h · W/S drive · A/D steer · Space brake</span>' : ' <span class="dim">· riding: you can shoot</span>');
+  tip.classList.toggle('hidden', !(nearMate || nearLoot || nearCar || (myCar && alive)) || bagOpen);
+  if (nearMate) tip.innerHTML = reviving ? 'Reviving ' + escapeHtml(nearMate.name) + '… ' + (nearMate.rv != null ? (nearMate.rv / 1000).toFixed(1) + ' s' : '') + ' <span class="dim">keep holding</span>' : F + 'Hold to revive ' + escapeHtml(nearMate.name);
+  else if (myCar) tip.innerHTML = F + 'Get out' + (mySeat === 0 ? ' <span class="dim">· ' + Math.round(Math.abs(carSpeed) * 3.6) + ' km/h · W/S drive · A/D steer · Space brake</span>' : ' <span class="dim">· riding: you can shoot</span>');
   else if (nearCar) {
     const free = [0, 1, 2, 3].filter((i) => !nearCar.occ[i]);
     tip.innerHTML = free.length ? F + (free[0] === 0 ? 'Drive' : 'Get in') : '<span class="dim">Car is full</span>';
@@ -1908,6 +2133,8 @@ function renderBag() {
     Object.keys(HEALS).map((k) => '<div class="bagRow"><span>' + HEALS[k].icon + ' ' + HEALS[k].name + ' ×' + (heals[k] || 0) +
       ' <span class="dim">(' + (HEALS[k].hp ? '+' + HEALS[k].hp + ' HP' : '+' + HEALS[k].boost + ' boost') + ')</span></span>' +
       (heals[k] ? btn('Use', { a: 'heal', k }, 'go') + btn('Drop', { a: 'dropheal', k }) : '') + '</div>').join('') +
+    Object.keys(THROWS).map((k) => '<div class="bagRow"><span>' + THROWS[k].icon + ' ' + THROWS[k].name + ' ×' + (throws[k] || 0) +
+      ' <span class="dim">(' + keyName(S.binds[k]) + ')</span></span>' + (throws[k] ? btn('Drop', { a: 'dropthrow', k }) : '') + '</div>').join('') +
     '<div class="bagRow"><span>Vest ' + Math.round(armor) + ' · Helmet ' + Math.round(helm) + '</span></div>' +
     bag.map((k, j) => '<div class="bagRow"><span>' + esc(ATTACH[k]?.name || k) + '</span>' +
       [0, 1].filter((i) => slots[i] && !(ATTACH[k]?.part === 'scope' && WEAPONS[slots[i]].scope)).map((i) => btn('On gun ' + (i + 1), { a: 'equip', bag: j, slot: i }, 'go')).join('') +
@@ -1923,6 +2150,7 @@ $('bag').addEventListener('click', (e) => {
   else if (d.a === 'dropgun') send({ t: 'drop', slot: n(d.slot) });
   else if (d.a === 'dropbag') send({ t: 'drop', bag: n(d.bag) });
   else if (d.a === 'dropheal') send({ t: 'drop', heal: d.k });
+  else if (d.a === 'dropthrow') send({ t: 'drop', throw: d.k });
   else if (d.a === 'heal') heal(d.k);
 });
 
@@ -1941,6 +2169,9 @@ function updateBrHud(nowT) {
   brHudAt = nowT;
   const z = zoneState, left = z.left - (nowT - zoneAt);
   $('brAlive').textContent = z.alive + ' ALIVE';
+  const mates = [...players.values()].filter(isMate);
+  $('squadHud').classList.toggle('hidden', !mates.length);
+  if (mates.length) $('squadHud').innerHTML = mates.map((r) => '<div class="mate' + (r.alive ? (r.downed ? ' down' : '') : ' out') + '"><span>' + escapeHtml(r.name) + (r.downed ? ' · DOWN' : '') + '</span><i><b style="width:' + (r.alive ? clamp(r.hp, 0, 100) : 0) + '%"></b></i></div>').join('');
   const b = boostNow();
   $('boostTrack').classList.toggle('hidden', b <= 0);
   $('boostBar').style.width = b + '%';
@@ -1974,6 +2205,9 @@ function drawMinimap() {
     g.strokeStyle = '#4fa3ff'; g.beginPath(); g.arc((z.x + H) * k, (z.z + H) * k, z.r * k, 0, Math.PI * 2); g.stroke();
     if (z.st !== 'final') { g.strokeStyle = '#ffffff'; g.beginPath(); g.arc((z.nx + H) * k, (z.nz + H) * k, z.nr * k, 0, Math.PI * 2); g.stroke(); }
   }
+  // squadmates: green dots (they're the only other players you always see)
+  g.fillStyle = '#5be37a';
+  for (const r of players.values()) if (isMate(r) && r.alive) { g.fillStyle = r.downed ? '#ff5a4a' : '#5be37a'; g.beginPath(); g.arc((r.mesh.position.x + H) * k, (r.mesh.position.z + H) * k, 3.5, 0, Math.PI * 2); g.fill(); }
   // cars: small light-blue blocks turned the way they face
   g.fillStyle = '#9fd8ff';
   for (const car of cars.values()) {
@@ -2040,7 +2274,7 @@ const BIND_LABELS = {
   forward: 'Move forward', back: 'Move back', left: 'Move left', right: 'Move right', jump: 'Jump', sprint: 'Sprint',
   crouch: 'Crouch / slide', prone: 'Prone', leanL: 'Lean left', leanR: 'Lean right', reload: 'Reload',
   slot1: 'Primary gun', slot2: 'Secondary gun', buy: 'Buy menu', scores: 'Scoreboard / bag (battle royale)', chat: 'Chat', mute: 'Mute',
-  interact: 'Pick up (battle royale)', heal: 'Heal (best item for now)',
+  interact: 'Pick up / car (battle royale)', heal: 'Heal (best item for now)', frag: 'Throw grenade', smoke: 'Throw smoke',
 };
 const getPath = (path) => path.split('.').reduce((o, k) => o[k], S);
 function setSetting(path, v) {
@@ -2160,22 +2394,33 @@ applySettings();
 
 /* ------------------------------------------------------------------- menu */
 // invite link: the server reports its public tunnel URL (npm run online) or its Wi-Fi address; ?room= adds the code
-let inviteUrl = '', inviteOnline = false, roomCode = '', matchMode = 'ffa';
+let inviteUrl = '', inviteOnline = false, inviteLan = [], roomCode = '', matchMode = 'ffa';
 const roomLink = () => (inviteUrl || location.origin) + '/?room=' + roomCode;
 function showInvite() {
-  const note = roomLink() + (inviteOnline ? '' : ' (same Wi-Fi only — run "npm run online" for friends anywhere)');
+  const note = roomLink() + (inviteOnline ? '' : ' (only friends on this home network — start with "npm run online" for friends anywhere)');
   document.querySelectorAll('.inviteText').forEach((el) => { el.textContent = note; });
+  // a PC on two networks (cable and Wi-Fi): let the host pick the one their friends are on
+  const many = !inviteOnline && inviteLan.length > 1;
+  document.querySelectorAll('.inviteNet').forEach((sel) => {
+    sel.classList.toggle('hidden', !many);
+    if (!many) return;
+    const opts = inviteLan.map((a) => `<option value="${escapeHtml(a.url)}">Friends on your ${escapeHtml(a.name)} network (${escapeHtml(a.ip)})</option>`).join('');
+    if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+    sel.value = inviteUrl;
+  });
   $('inviteUrl').textContent = inviteOnline ? roomLink() : 'room ' + roomCode;
 }
 // asked again whenever a room is shown, so the link picks up the online address once the tunnel is up
 function refreshInvite() {
   fetch('/api/invite').then((r) => r.json()).then((d) => {
-    inviteUrl = d.url || location.origin;
     inviteOnline = !!d.online;
+    inviteLan = d.lan || [];
+    if (inviteOnline || !inviteLan.some((a) => a.url === inviteUrl)) inviteUrl = d.url || location.origin; // keep the host's pick
     if (roomCode) showInvite();
   }).catch(() => { inviteUrl = location.origin; });
 }
 refreshInvite();
+document.querySelectorAll('.inviteNet').forEach((sel) => sel.addEventListener('change', () => { inviteUrl = sel.value; showInvite(); }));
 document.querySelectorAll('.inviteCopy').forEach((btn) => btn.addEventListener('click', async () => {
   const url = roomLink();
   try { await navigator.clipboard.writeText(url); btn.textContent = '✓ Link copied — paste it to your friends'; }
@@ -2209,6 +2454,7 @@ const OPT_LABEL = {
   setMax: (v) => v + ' players', setTime: (v) => (v ? v + ' min' : 'No limit'),
   setMoney: (v) => '$' + v, setRespawn: (v) => v + ' s',
 };
+const SQUAD_WORD = { 1: 'Solo', 2: 'Duos', 4: 'Squads' };
 function renderLobby(m) {
   lobbyState = m;
   const st = m.settings, isHost = m.host === m.you, tdm = st.mode === 'tdm';
@@ -2229,7 +2475,19 @@ function renderLobby(m) {
   $('setBots').value = st.bots; $('setSkill').value = st.skill;
   if ($('setKtw').value !== String(st.ktw)) { fillSelect($('setKtw'), [[st.ktw, st.ktw], ...m.ktws.map((k) => [k, k])]); $('setKtw').value = st.ktw; }
   $('setFF').checked = st.ff; $('setPrivate').checked = st.private; $('setVote').checked = st.vote; $('setBrRespawn').checked = st.brRespawn;
-  $('setFF').closest('label').classList.toggle('hidden', !tdm);
+  const squads = st.mode === 'br' && st.squad > 1;
+  $('setFF').closest('label').classList.toggle('hidden', !tdm && !squads);
+  $('setSquad').value = String(st.squad);
+  $('setSquad').closest('label').classList.toggle('hidden', st.mode !== 'br');
+  // squad picker: everyone picks a squad (or leaves it to the server)
+  $('squadPick').classList.toggle('hidden', !squads);
+  if (squads) {
+    const n = Math.ceil(st.maxPlayers / st.squad);
+    const btn = (i, label, members, full) => `<button class="squadBtn${me && (i === 'auto' ? me.squad === null : me.squad === i) ? ' on' : ''}" data-sq="${i}"${full && !(me && me.squad === i) ? ' disabled' : ''}>${label}<span class="dim">${members}</span></button>`;
+    $('squadPick').innerHTML = '<div class="dim">Pick a squad to play with your friends:</div>' +
+      btn('auto', 'Any squad', ' (the server picks)', false) +
+      Array.from({ length: n }, (_, i) => { const ps = m.players.filter((p) => p.squad === i); return btn(i, 'Squad ' + (i + 1), ps.length ? ' · ' + ps.map((p) => escapeHtml(p.n)).join(', ') : ' · empty', ps.length >= st.squad); }).join('');
+  }
   // battle royale has its own map and rules: hide what it doesn't use
   const br = st.mode === 'br';
   for (const id of ['setKtw', 'setTime', 'setMoney', 'setVote']) $(id).closest('label').classList.toggle('hidden', br);
@@ -2261,7 +2519,7 @@ function renderLobby(m) {
     `<li><span class="${p.ready ? 'ok' : 'wait'}">${p.ready ? '✔' : '…'}</span> ` +
     `<span class="${tdm ? 'team' + p.side : ''}">${escapeHtml(p.n)}</span>` +
     `${p.i === m.host ? ' ★' : ''}${p.i === m.you ? ' <span class="dim">(you)</span>' : ''}` +
-    `${tdm ? ` <span class="dim">· ${p.side ? 'BLUE' : 'RED'}</span>` : ''}</li>`
+    `${tdm ? ` <span class="dim">· ${p.side ? 'BLUE' : 'RED'}</span>` : ''}${squads && p.squad !== null ? ` <span class="dim">· squad ${p.squad + 1}</span>` : ''}</li>`
   ).join('');
   $('sideBtn').classList.toggle('hidden', !tdm);
   $('sideBtn').textContent = '⇄ Switch to ' + (me && me.side ? 'RED' : 'BLUE');
@@ -2273,7 +2531,7 @@ const sendSettings = () => send({
   ktw: Number($('setKtw').value), bots: Number($('setBots').value), skill: $('setSkill').value,
   maxPlayers: Number($('setMax').value), time: Number($('setTime').value), money: Number($('setMoney').value),
   respawn: Number($('setRespawn').value), ff: $('setFF').checked, private: $('setPrivate').checked, vote: $('setVote').checked,
-  brRespawn: $('setBrRespawn').checked,
+  brRespawn: $('setBrRespawn').checked, squad: Number($('setSquad').value),
 });
 document.querySelectorAll('#lobbySettings select, #lobbySettings input').forEach((s) => s.addEventListener('change', sendSettings));
 
@@ -2309,6 +2567,10 @@ $('startBtn').addEventListener('click', () => send({ t: 'start' }));
 $('sideBtn').addEventListener('click', () => {
   const me = lobbyState && lobbyState.players.find((p) => p.i === lobbyState.you);
   send({ t: 'side', side: me && me.side ? 0 : 1 });
+});
+$('squadPick').addEventListener('click', (e) => {
+  const b = e.target.closest('.squadBtn');
+  if (b) send({ t: 'squad', squad: b.dataset.sq === 'auto' ? null : Number(b.dataset.sq) });
 });
 $('leaveBtn').addEventListener('click', () => { leaving = true; ws?.close(); });
 
